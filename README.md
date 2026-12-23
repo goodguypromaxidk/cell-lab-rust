@@ -7,7 +7,7 @@ A high-performance open-source PC port of **Cell Lab** written in Rust + `macroq
 ## Quick Play (No Rust Required)
 1. Download **CellLabRust_v2_Windows.zip** from the [Releases](https://github.com) page.
 2. Extract the `.zip` into any folder and double-click **`celllabrust_v2.exe`**.
-3. *(Optional)* Copy `assets/` and `res/raw/` from your own Android Cell Lab APK into `./assets/challenges/` and `./assets/audio/` to unlock the 66 original campaign levels and soundtrack. (--still work in profress--)
+3. *(Optional)* Copy `assets/` and `res/raw/` from your own Android Cell Lab APK into `./assets/challenges/` and `./assets/audio/` to unlock the 66 original campaign levels and soundtrack. (--still work in progress--)
 
 ## Features
 - **1:1 Simulation Fidelity:** All 18 cell types, `S1-S4` chemical signals, adhesin physics, Smart Evolution, and species tracking.

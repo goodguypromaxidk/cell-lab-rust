@@ -7,3 +7,8 @@ assets/audio/*
 !assets/audio/.gitkeep
 assets/challenges/*
 !assets/challenges/.gitkeep
+
+*.pdb
+*.ps1
+*.txt
+constants.rs

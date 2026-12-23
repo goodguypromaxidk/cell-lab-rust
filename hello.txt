@@ -1,0 +1,297 @@
+e|encode_android_v23" -Context 0,140
+
+> src\cell_lab_io.rs:1027:pub fn encode_android_v23_substrate(world: &World) -> Result<Vec<u8>, String> {
+  src\cell_lab_io.rs:1028:    let cfg = &world.config;
+  src\cell_lab_io.rs:1029:    let dish_radius = finite_clamp(
+  src\cell_lab_io.rs:1030:        cfg.dish_radius,
+  src\cell_lab_io.rs:1031:        ANDROID_EXPORT_MIN_DISH_RADIUS,
+  src\cell_lab_io.rs:1032:        ANDROID_EXPORT_MAX_DISH_RADIUS,
+  src\cell_lab_io.rs:1033:        ANDROID_DEFAULT_DISH_RADIUS,
+  src\cell_lab_io.rs:1034:    );
+  src\cell_lab_io.rs:1035:    let max_cells = cfg.max_cells.clamp(10, ANDROID_EXPORT_MAX_CELLS);
+  src\cell_lab_io.rs:1036:    let max_foods = cfg.max_foods.clamp(0, ANDROID_EXPORT_MAX_FOODS);
+  src\cell_lab_io.rs:1037:    let export_cell_count = world.cells.len().min(max_cells);
+  src\cell_lab_io.rs:1038:    let nitrate_env = finite_clamp(cfg.nitrates, 0.0, 1.0, NITRATE_ENV);
+  src\cell_lab_io.rs:1039:
+  src\cell_lab_io.rs:1040:    // 1. Outer 199-byte (`0xC7`) v23 header — zero Rust-only fields written
+  src\cell_lab_io.rs:1041:    let mut hdr = ByteWriter::with_capacity(ANDROID_SUBSTRATE_HEADER_LEN_V23);
+  src\cell_lab_io.rs:1042:    hdr.write_i32(ANDROID_SUBSTRATE_V23); // 0..4: cw_ver = 23
+  src\cell_lab_io.rs:1043:    hdr.write_f64(finite_clamp(world.time, 0.0, 1e9, 0.0)); // 4..12: saved_time
+  src\cell_lab_io.rs:1044:    hdr.write_i32(export_cell_count as i32); // 12..16: cell_count (<= max_cells <= 2500)
+  src\cell_lab_io.rs:1045:    hdr.write_i32(ANDROID_SUBSTRATE_V23); // 16..20: env_ver = 23
+  src\cell_lab_io.rs:1046:
+  src\cell_lab_io.rs:1047:    // 8 environment f64 doubles (20..84)
+  src\cell_lab_io.rs:1048:    hdr.write_f64(finite_clamp(cfg.nutrient_rate, 0.0, 15.0, 0.0)); // 20..28
+  src\cell_lab_io.rs:1049:    hdr.write_f64(finite_clamp(cfg.nutrient_size, 0.02, 1.15, FOOD_MASS)); // 28..36
+  src\cell_lab_io.rs:1050:    hdr.write_f64(finite_clamp(cfg.radiation, 0.0, 0.09, 0.0)); // 36..44
+  src\cell_lab_io.rs:1051:    hdr.write_f64(finite_clamp(cfg.light_amount, 0.0, 2.0, 0.0)); // 44..52
+  src\cell_lab_io.rs:1052:    hdr.write_f64(finite_clamp(cfg.light_dir_change, 0.0, 1.0, 0.0)); // 52..60
+  src\cell_lab_io.rs:1053:    hdr.write_f64(finite_clamp(cfg.light_range, 0.1, 2.0, 0.72)); // 60..68
+  src\cell_lab_io.rs:1054:    hdr.write_f64(finite_clamp(
+  src\cell_lab_io.rs:1055:        cfg.sun_angle,
+  src\cell_lab_io.rs:1056:        -1e6,
+  src\cell_lab_io.rs:1057:        1e6,
+  src\cell_lab_io.rs:1058:        std::f64::consts::FRAC_PI_2,
+  src\cell_lab_io.rs:1059:    )); // 68..76
+  src\cell_lab_io.rs:1060:    hdr.write_f64(finite_clamp(cfg.viscosity, 0.0, 150.0, VISCOSITY)); // 76..84
+  src\cell_lab_io.rs:1061:
+  src\cell_lab_io.rs:1062:    // 18-item gene pool (84..106)
+  src\cell_lab_io.rs:1063:    hdr.write_i32(NUM_CELL_TYPES as i32); // 84..88: allowed_len = 18
+  src\cell_lab_io.rs:1064:    for i in 0..NUM_CELL_TYPES {
+  src\cell_lab_io.rs:1065:        hdr.write_bool(cfg.allowed_cell_types[i]);
+  src\cell_lab_io.rs:1066:    }
+  src\cell_lab_io.rs:1067:
+  src\cell_lab_io.rs:1068:    // 93-byte v23 tail (106..199)
+  src\cell_lab_io.rs:1069:    hdr.write_bool(cfg.contaminate); // 106
+  src\cell_lab_io.rs:1070:    hdr.write_f64(finite_clamp(cfg.gravity, -1.0, 1.0, 0.0)); // 107..115
+  src\cell_lab_io.rs:1071:    hdr.write_f64(finite_clamp(cfg.density, -3.3, 3.3, 0.0)); // 115..123
+  src\cell_lab_io.rs:1072:    hdr.write_f64(finite_clamp(cfg.density_gradient, 0.0, 1.0, 0.0)); // 123..131
+  src\cell_lab_io.rs:1073:    hdr.write_bool(cfg.kill_at_edge); // 131
+  src\cell_lab_io.rs:1074:    hdr.write_f64(nitrate_env); // 132..140
+  src\cell_lab_io.rs:1075:    hdr.write_i32(max_cells as i32); // 140..144 (10..=2500)
+  src\cell_lab_io.rs:1076:    hdr.write_i32(max_foods as i32); // 144..148 (0..=10000)
+  src\cell_lab_io.rs:1077:    hdr.write_f64(dish_radius); // 148..156 (0.25..=4.0)
+  src\cell_lab_io.rs:1078:    hdr.write_f64(finite_clamp(cfg.dynamic_friction, 0.0, 8.0, 0.0)); // 156..164
+  src\cell_lab_io.rs:1079:    hdr.write_f64(finite_clamp(cfg.static_friction, 0.0, 8.0, 0.0)); // 164..172
+  src\cell_lab_io.rs:1080:    hdr.write_bool(world.only_point_mutations); // 172
+  src\cell_lab_io.rs:1081:    hdr.write_f32(finite_clamp(cfg.salinity, 0.0, 1.0, SALINITY) as f32); // 173..177
+  src\cell_lab_io.rs:1082:    hdr.write_bool(cfg.cell_aging); // 177
+  src\cell_lab_io.rs:1083:    hdr.write_f64(finite_clamp(cfg.nutrient_lumpiness, 0.0, 100.0, 0.0)); // 178..186
+  src\cell_lab_io.rs:1084:    hdr.write_f64(finite_clamp(cfg.nutrient_lump_size, 0.01, 0.20, 0.03)); // 186..194
+  src\cell_lab_io.rs:1085:    hdr.write_bool(cfg.mobile_food); // 194
+  src\cell_lab_io.rs:1086:    hdr.write_f32(finite_clamp(cfg.nutrient_coating, 0.0, 1.0, 0.0) as f32); // 195..199
+  src\cell_lab_io.rs:1087:    debug_assert_eq!(hdr.buf.len(), ANDROID_SUBSTRATE_HEADER_LEN_V23);
+  src\cell_lab_io.rs:1088:
+  src\cell_lab_io.rs:1089:    // 2. Inner stream: 13,734 bytes per cell + 4-byte food_count + 12 bytes per food pellet
+  src\cell_lab_io.rs:1090:    const CELL_STRIDE_V23: usize = 96
+  src\cell_lab_io.rs:1091:        + ANDROID_LINK_SLOTS_V23 * ANDROID_LINK_SIZE_V23
+  src\cell_lab_io.rs:1092:        + 17
+  src\cell_lab_io.rs:1093:        + 4
+  src\cell_lab_io.rs:1094:        + MAX_MODES * GENOME_MODE_SIZE_V95
+  src\cell_lab_io.rs:1095:        + ANDROID_CELL_TAIL_LEN_V23;
+  src\cell_lab_io.rs:1096:    let mut inner = ByteWriter::with_capacity(
+  src\cell_lab_io.rs:1097:        export_cell_count * CELL_STRIDE_V23 + 4 + world.foods.len().min(max_foods) * 12,
+  src\cell_lab_io.rs:1098:    );
+  src\cell_lab_io.rs:1099:    let mut genome_cache: HashMap<usize, Vec<u8>> = HashMap::new();
+  src\cell_lab_io.rs:1100:
+  src\cell_lab_io.rs:1101:    for (cell_idx, c) in world.cells.iter().take(export_cell_count).enumerate() {
+  src\cell_lab_io.rs:1102:        let cell_radius = finite_clamp(c.radius, MIN_R, MAX_R, MIN_R);
+  src\cell_lab_io.rs:1103:        let mut cx = finite_clamp(c.x, -dish_radius, dish_radius, 0.0);
+  src\cell_lab_io.rs:1104:        let mut cy = finite_clamp(c.y, -dish_radius, dish_radius, 0.0);
+  src\cell_lab_io.rs:1105:        let max_cell_r = (dish_radius - cell_radius).max(0.0);
+  src\cell_lab_io.rs:1106:        let d2 = cx * cx + cy * cy;
+  src\cell_lab_io.rs:1107:        if d2 > max_cell_r * max_cell_r && d2 > 1e-12 {
+  src\cell_lab_io.rs:1108:            let sc = max_cell_r / d2.sqrt();
+  src\cell_lab_io.rs:1109:            cx *= sc;
+  src\cell_lab_io.rs:1110:            cy *= sc;
+  src\cell_lab_io.rs:1111:        }
+  src\cell_lab_io.rs:1112:        let telomeres = if c.telomeres == -1 || (0..=1000).contains(&c.telomeres) {
+  src\cell_lab_io.rs:1113:            c.telomeres
+  src\cell_lab_io.rs:1114:        } else {
+  src\cell_lab_io.rs:1115:            -1
+  src\cell_lab_io.rs:1116:        };
+  src\cell_lab_io.rs:1117:
+  src\cell_lab_io.rs:1118:        // 96-byte kinematics header
+  src\cell_lab_io.rs:1119:        inner.write_i32(ANDROID_SUBSTRATE_V23); // +0..+4
+  src\cell_lab_io.rs:1120:        inner.write_f64(cx); // +4..+12
+  src\cell_lab_io.rs:1121:        inner.write_f64(cy); // +12..+20
+  src\cell_lab_io.rs:1122:        inner.write_f64(Cell::wrap_angle(finite_clamp(c.angle, -1e6, 1e6, 0.0))); // +20..+28
+  src\cell_lab_io.rs:1123:        inner.write_f64(finite_clamp(c.tail_phase as f64, -1000.0, 1000.0, 0.0)); // +28..+36
+  src\cell_lab_io.rs:1124:        inner.write_f64(finite_clamp(c.vx, -50.0, 50.0, 0.0)); // +36..+44
+  src\cell_lab_io.rs:1125:        inner.write_f64(finite_clamp(c.vy, -50.0, 50.0, 0.0)); // +44..+52
+  src\cell_lab_io.rs:1126:        inner.write_f64(0.0); // +52..+60: internal field (`_d6`)
+  src\cell_lab_io.rs:1127:        inner.write_f64(finite_clamp(c.ang_vel, -50.0, 50.0, 0.0)); // +60..+68
+  src\cell_lab_io.rs:1128:        inner.write_f64(cell_radius); // +68..+76
+  src\cell_lab_io.rs:1129:        inner.write_f64(finite_clamp(c.mass, MIN_MASS, c.max_mass(), DEFAULT_SPAWN_MASS));
+// +76..+84
+  src\cell_lab_io.rs:1130:        inner.write_f64(finite_clamp(c.age, 0.0, 10_000.0, 0.1)); // +84..+92
+  src\cell_lab_io.rs:1131:        inner.write_i32(ANDROID_LINK_SLOTS_V23 as i32); // +92..+96: 20 fixed link slots
+  src\cell_lab_io.rs:1132:
+  src\cell_lab_io.rs:1133:        // 20 × 45 = 900 bytes of adhesin link slots (compacting valid in-range links to the
+front)
+  src\cell_lab_io.rs:1134:        let mut written_links = 0usize;
+  src\cell_lab_io.rs:1135:        for b in 0..c.bond_count.min(MAX_BONDS) {
+  src\cell_lab_io.rs:1136:            if written_links >= ANDROID_LINK_SLOTS_V23 {
+  src\cell_lab_io.rs:1137:                break;
+  src\cell_lab_io.rs:1138:            }
+  src\cell_lab_io.rs:1139:            let bond = c.bonds[b];
+  src\cell_lab_io.rs:1140:            if bond.partner < export_cell_count && bond.partner != cell_idx {
+  src\cell_lab_io.rs:1141:                inner.write_i32(bond.partner as i32);
+  src\cell_lab_io.rs:1142:                inner.write_f64(Cell::wrap_angle(finite_clamp(bond.angle1, -1e6, 1e6, 0.0)));
+  src\cell_lab_io.rs:1143:                inner.write_f64(Cell::wrap_angle(finite_clamp(bond.angle2, -1e6, 1e6, 0.0)));
+  src\cell_lab_io.rs:1144:                inner.write_bool(bond.is_birth_bond);
+  src\cell_lab_io.rs:1145:                inner.write_bytes(&[0u8; 24]);
+  src\cell_lab_io.rs:1146:                written_links += 1;
+  src\cell_lab_io.rs:1147:            }
+  src\cell_lab_io.rs:1148:        }
+  src\cell_lab_io.rs:1149:        for _ in written_links..ANDROID_LINK_SLOTS_V23 {
+  src\cell_lab_io.rs:1150:            inner.write_i32(-1);
+  src\cell_lab_io.rs:1151:            inner.write_f64(0.0);
+  src\cell_lab_io.rs:1152:            inner.write_f64(0.0);
+  src\cell_lab_io.rs:1153:            inner.write_bool(true); // matches empty slots in `dig3.substrate`
+  src\cell_lab_io.rs:1154:            inner.write_bytes(&[0u8; 24]);
+  src\cell_lab_io.rs:1155:        }
+  src\cell_lab_io.rs:1156:
+  src\cell_lab_io.rs:1157:        // 17-byte pre-genome pad (`+996..+1013`)
+  src\cell_lab_io.rs:1158:        inner.write_i32(0); // +0..+4: cell state default
+  src\cell_lab_io.rs:1159:        inner.write_bool(c.mirror); // +4
+  src\cell_lab_io.rs:1160:        inner.write_f32(finite_clamp_f32(c.color[0], 0.0, 1.0, 0.85)); // +5..+9
+  src\cell_lab_io.rs:1161:        inner.write_f32(finite_clamp_f32(c.color[1], 0.0, 1.0, 0.35)); // +9..+13
+  src\cell_lab_io.rs:1162:        inner.write_f32(finite_clamp_f32(c.color[2], 0.0, 1.0, 0.35)); // +13..+17
+  src\cell_lab_io.rs:1163:
+  src\cell_lab_io.rs:1164:        // 4 + 40 × 315 = 12,604-byte embedded v23 genome (`u` before `v`, cached by Arc
+pointer)
+  src\cell_lab_io.rs:1165:        let g_key = Arc::as_ptr(&c.genome) as usize;
+  src\cell_lab_io.rs:1166:        let g_bytes = genome_cache
+  src\cell_lab_io.rs:1167:            .entry(g_key)
+> src\cell_lab_io.rs:1220:pub fn save_android_substrate(path: &Path, world: &World) -> Result<(), String> {
+  src\cell_lab_io.rs:1221:    if let Some(parent) = path.parent() {
+  src\cell_lab_io.rs:1222:        if !parent.as_os_str().is_empty() {
+  src\cell_lab_io.rs:1223:            fs::create_dir_all(parent)
+  src\cell_lab_io.rs:1224:                .map_err(|e| format!("Failed to create directory: {}", e))?;
+  src\cell_lab_io.rs:1225:        }
+  src\cell_lab_io.rs:1226:    }
+> src\cell_lab_io.rs:1227:    let encoded = encode_android_v23_substrate(world)?;
+  src\cell_lab_io.rs:1228:    fs::write(path, encoded).map_err(|e| format!("Failed to write substrate file: {}", e))
+  src\cell_lab_io.rs:1229:}
+  src\cell_lab_io.rs:1230:
+  src\cell_lab_io.rs:1231:fn load_clrs_substrate(payload: &[u8], world: &mut World) -> Result<(), String> {
+  src\cell_lab_io.rs:1232:    let mut r = ByteReader::new(payload);
+  src\cell_lab_io.rs:1233:    let _version = r.read_i32()?;
+  src\cell_lab_io.rs:1234:    let mut cfg = SubstrateConfig::default();
+  src\cell_lab_io.rs:1235:    cfg.dish_radius = finite_clamp(
+  src\cell_lab_io.rs:1236:        r.read_f32()? as f64,
+  src\cell_lab_io.rs:1237:        0.25 * DISH_RADIUS,
+  src\cell_lab_io.rs:1238:        10.0 * DISH_RADIUS,
+  src\cell_lab_io.rs:1239:        DISH_RADIUS,
+  src\cell_lab_io.rs:1240:    );
+  src\cell_lab_io.rs:1241:    cfg.viscosity = finite_clamp(r.read_f32()? as f64, 0.0, 150.0, VISCOSITY);
+  src\cell_lab_io.rs:1242:    cfg.gravity = finite_clamp(r.read_f32()? as f64, -1.0, 1.0, GRAVITY);
+  src\cell_lab_io.rs:1243:    cfg.density = finite_clamp(r.read_f32()? as f64, -3.3, 3.3, 0.0);
+  src\cell_lab_io.rs:1244:    cfg.density_gradient = finite_clamp(r.read_f32()? as f64, 0.0, 1.0, 0.0);
+  src\cell_lab_io.rs:1245:    cfg.nutrient_rate = finite_clamp(r.read_f32()? as f64, 0.0, 15.0, FOOD_SPAWN_RATE);
+  src\cell_lab_io.rs:1246:    cfg.nutrient_size = finite_clamp(r.read_f32()? as f64, 0.02, 1.15, FOOD_MASS);
+  src\cell_lab_io.rs:1247:    cfg.nutrient_lumpiness = finite_clamp(r.read_f32()? as f64, 0.0, 100.0, 0.0);
+  src\cell_lab_io.rs:1248:    cfg.nutrient_lump_size = finite_clamp(r.read_f32()? as f64, 0.01, 0.20, 0.03);
+  src\cell_lab_io.rs:1249:    cfg.nutrient_coating = finite_clamp(r.read_f32()? as f64, 0.0, 1.0, 0.0);
+  src\cell_lab_io.rs:1250:    cfg.light_amount = finite_clamp(r.read_f32()? as f64, 0.0, 2.0, 0.0);
+  src\cell_lab_io.rs:1251:    cfg.light_range = finite_clamp(r.read_f32()? as f64, 0.1, 2.0, 0.72);
+  src\cell_lab_io.rs:1252:    cfg.light_dir_change = finite_clamp(r.read_f32()? as f64, 0.0, 1.0, 0.0);
+  src\cell_lab_io.rs:1253:    cfg.sun_angle = finite_clamp(
+  src\cell_lab_io.rs:1254:        r.read_f32()? as f64,
+  src\cell_lab_io.rs:1255:        -std::f64::consts::PI,
+  src\cell_lab_io.rs:1256:        std::f64::consts::PI,
+  src\cell_lab_io.rs:1257:        std::f64::consts::FRAC_PI_2,
+  src\cell_lab_io.rs:1258:    );
+  src\cell_lab_io.rs:1259:    cfg.salinity = finite_clamp(r.read_f32()? as f64, 0.0, 1.0, SALINITY);
+  src\cell_lab_io.rs:1260:    cfg.nitrates = finite_clamp(r.read_f32()? as f64, 0.0, 1.0, NITRATE_ENV);
+  src\cell_lab_io.rs:1261:    cfg.radiation = finite_clamp(r.read_f32()? as f64, 0.0, 0.09, 0.0);
+  src\cell_lab_io.rs:1262:    cfg.static_friction = finite_clamp(r.read_f32()? as f64, 0.0, 8.0, 0.0);
+  src\cell_lab_io.rs:1263:    cfg.dynamic_friction = finite_clamp(r.read_f32()? as f64, 0.0, 8.0, 0.0);
+  src\cell_lab_io.rs:1264:    cfg.max_cells = r.read_i32()?.clamp(10, 100_000) as usize;
+  src\cell_lab_io.rs:1265:    cfg.max_foods = r.read_i32()?.clamp(0, 100_000) as usize;
+  src\cell_lab_io.rs:1266:    cfg.climate_era_hours = r.read_i32()?.max(0) as u32;
+  src\cell_lab_io.rs:1267:    let allowed_mask = r.read_u32()?;
+  src\cell_lab_io.rs:1268:    for i in 0..NUM_CELL_TYPES {
+  src\cell_lab_io.rs:1269:        cfg.allowed_cell_types[i] = (allowed_mask & (1u32 << i)) != 0;
+  src\cell_lab_io.rs:1270:    }
+  src\cell_lab_io.rs:1271:    let flags = r.read_u8()?;
+  src\cell_lab_io.rs:1272:    cfg.kill_at_edge = (flags & 1) != 0;
+  src\cell_lab_io.rs:1273:    cfg.cell_aging = (flags & 2) != 0;
+  src\cell_lab_io.rs:1274:    cfg.mobile_food = (flags & 4) != 0;
+  src\cell_lab_io.rs:1275:    cfg.contaminate = (flags & 8) != 0;
+  src\cell_lab_io.rs:1276:    cfg.safe_env_drift = (flags & 16) != 0;
+  src\cell_lab_io.rs:1277:    let only_point = (flags & 32) != 0;
+  src\cell_lab_io.rs:1278:    let saved_time = finite_clamp(r.read_f64()?, 0.0, 1e9, 0.0);
+  src\cell_lab_io.rs:1279:
+  src\cell_lab_io.rs:1280:    r.pos = SUBSTRATE_HEADER_LEN;
+  src\cell_lab_io.rs:1281:    world.reset_plate(cfg, 0, false);
+  src\cell_lab_io.rs:1282:    world.only_point_mutations = only_point;
+  src\cell_lab_io.rs:1283:    world.time = saved_time;
+  src\cell_lab_io.rs:1284:
+  src\cell_lab_io.rs:1285:    if r.remaining() >= 4 {
+  src\cell_lab_io.rs:1286:        let g_count = r.read_u32()? as usize;
+  src\cell_lab_io.rs:1287:        let mut genomes: Vec<Arc<Genome>> = Vec::with_capacity(g_count.min(4096));
+  src\cell_lab_io.rs:1288:        for _ in 0..g_count {
+  src\cell_lab_io.rs:1289:            let gl = r.read_u32()? as usize;
+  src\cell_lab_io.rs:1290:            let gbytes = r.read_bytes(gl)?;
+  src\cell_lab_io.rs:1291:            genomes.push(Arc::new(decode_genome_payload(gbytes)?));
+  src\cell_lab_io.rs:1292:        }
+  src\cell_lab_io.rs:1293:
+  src\cell_lab_io.rs:1294:        let f_count = (r.read_u32()? as usize).min(cfg.max_foods);
+  src\cell_lab_io.rs:1295:        for _ in 0..f_count {
+  src\cell_lab_io.rs:1296:            let x = r.read_f32()?;
+  src\cell_lab_io.rs:1297:            let y = r.read_f32()?;
+  src\cell_lab_io.rs:1298:            let mass = r.read_f32()?;
+  src\cell_lab_io.rs:1299:            let vx = r.read_f32()?;
+  src\cell_lab_io.rs:1300:            let vy = r.read_f32()?;
+  src\cell_lab_io.rs:1301:            let toxicity = r.read_f32()?;
+  src\cell_lab_io.rs:1302:            let coating = r.read_f32()?;
+  src\cell_lab_io.rs:1303:            if x.is_finite() && y.is_finite() && mass.is_finite() && mass > 0.0 {
+  src\cell_lab_io.rs:1304:                world.foods.push(Food {
+  src\cell_lab_io.rs:1305:                    x,
+  src\cell_lab_io.rs:1306:                    y,
+  src\cell_lab_io.rs:1307:                    mass,
+  src\cell_lab_io.rs:1308:                    vx: if vx.is_finite() { vx } else { 0.0 },
+  src\cell_lab_io.rs:1309:                    vy: if vy.is_finite() { vy } else { 0.0 },
+  src\cell_lab_io.rs:1310:                    toxicity: finite_clamp_f32(toxicity, 0.0, 1.0, 0.0),
+  src\cell_lab_io.rs:1311:                    coating: finite_clamp_f32(coating, 0.0, 1.0, 0.0),
+  src\cell_lab_io.rs:1312:                });
+  src\cell_lab_io.rs:1313:            }
+  src\cell_lab_io.rs:1314:        }
+  src\cell_lab_io.rs:1315:
+  src\cell_lab_io.rs:1316:        let c_count = (r.read_u32()? as usize).min(cfg.max_cells);
+  src\cell_lab_io.rs:1317:        let max_r = (cfg.dish_radius * 0.999).max(0.01);
+  src\cell_lab_io.rs:1318:        for _ in 0..c_count {
+  src\cell_lab_io.rs:1319:            let mut x = r.read_f64()?;
+  src\cell_lab_io.rs:1320:            let mut y = r.read_f64()?;
+  src\cell_lab_io.rs:1321:            let vx = r.read_f64()?;
+  src\cell_lab_io.rs:1322:            let vy = r.read_f64()?;
+  src\cell_lab_io.rs:1323:            let angle = r.read_f64()?;
+  src\cell_lab_io.rs:1324:            let ang_vel = r.read_f64()?;
+  src\cell_lab_io.rs:1325:            let radius = r.read_f64()?;
+  src\cell_lab_io.rs:1326:            let mass = r.read_f64()?;
+  src\cell_lab_io.rs:1327:            let nitrate = r.read_f64()?;
+  src\cell_lab_io.rs:1328:            let age = r.read_f64()?;
+  src\cell_lab_io.rs:1329:            let mut signals = [0.0f64; 4];
+  src\cell_lab_io.rs:1330:            for s in &mut signals {
+  src\cell_lab_io.rs:1331:                *s = finite_clamp(r.read_f32()? as f64, -1.0, 1.0, 0.0);
+  src\cell_lab_io.rs:1332:            }
+  src\cell_lab_io.rs:1333:            let dna_damage = finite_clamp_f32(r.read_f32()?, 0.0, 10.0, 0.0);
+  src\cell_lab_io.rs:1334:            let injury = finite_clamp_f32(r.read_f32()?, 0.0, 10.0, 0.0);
+  src\cell_lab_io.rs:1335:            let tail_phase = finite_clamp_f32(r.read_f32()?, -1000.0, 1000.0, 0.0);
+  src\cell_lab_io.rs:1336:            let telomeres = r.read_i32()?;
+  src\cell_lab_io.rs:1337:            let g_idx = r.read_u32()? as usize;
+  src\cell_lab_io.rs:1338:            let mode_idx = (r.read_u16()? as usize).min(MAX_MODES - 1);
+  src\cell_lab_io.rs:1339:            let mirror = r.read_bool()?;
+  src\cell_lab_io.rs:1340:
+  src\cell_lab_io.rs:1341:            if !x.is_finite() || !y.is_finite() {
+  src\cell_lab_io.rs:1342:                continue;
+  src\cell_lab_io.rs:1343:            }
+  src\cell_lab_io.rs:1344:            let d2 = x * x + y * y;
+  src\cell_lab_io.rs:1345:            if d2 >= max_r * max_r {
+  src\cell_lab_io.rs:1346:                let sc = max_r / d2.sqrt().max(1e-6);
+  src\cell_lab_io.rs:1347:                x *= sc;
+  src\cell_lab_io.rs:1348:                y *= sc;
+  src\cell_lab_io.rs:1349:            }
+  src\cell_lab_io.rs:1350:            let genome = genomes
+  src\cell_lab_io.rs:1351:                .get(g_idx)
+  src\cell_lab_io.rs:1352:                .cloned()
+  src\cell_lab_io.rs:1353:                .unwrap_or_else(|| Arc::clone(&world.working_genome));
+  src\cell_lab_io.rs:1354:            if world.spawn_genome_cell(x, y, angle, Arc::clone(&genome), mass.max(MIN_MASS))
+{
+  src\cell_lab_io.rs:1355:                if let Some(cell) = world.cells.last_mut() {
+  src\cell_lab_io.rs:1356:                    let m = &genome.modes[mode_idx];
+  src\cell_lab_io.rs:1357:                    cell.vx = finite_clamp(vx, -50.0, 50.0, 0.0);
+  src\cell_lab_io.rs:1358:                    cell.vy = finite_clamp(vy, -50.0, 50.0, 0.0);
+  src\cell_lab_io.rs:1359:                    cell.ang_vel = finite_clamp(ang_vel, -50.0, 50.0, 0.0);
+  src\cell_lab_io.rs:1360:                    cell.mode_idx = mode_idx;
+  src\cell_lab_io.rs:1361:                    cell.cell_type = m.cell_type;
+  src\cell_lab_io.rs:1362:                    cell.color = m.color;
+  src\cell_lab_io.rs:1363:                    cell.swim_force_cache = m.swim_force;
+  src\cell_lab_io.rs:1364:                    cell.radius = finite_clamp(radius, MIN_R, MAX_R, MIN_R);
+  src\cell_lab_io.rs:1365:                    cell.mass = finite_clamp(mass, MIN_MASS, cell.max_mass(),
+DEFAULT_SPAWN_MASS);
+  src\cell_lab_io.rs:1366:                    cell.nitrate = finite_clamp(nitrate, 0.0, 1.0, NITRATE_ENV);
+  src\cell_lab_io.rs:1367:                    cell.age = finite_clamp(age, 0.0, 240.0, 0.1);
+

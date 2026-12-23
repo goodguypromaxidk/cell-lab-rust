@@ -1,0 +1,2956 @@
+use std::collections::HashSet;
+use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
+
+use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
+use macroquad::prelude::*;
+
+use crate::cell::Cell;
+use crate::constants::*;
+use crate::genome::{CellType, Mode, SignalParam};
+use crate::mods::{LightingConfig, LuaDrawCommand};
+use crate::world::{World, MUTATION_VISUAL_SECS};
+
+pub const SETTINGS_PATH: &str = "settings.toml";
+
+pub const WINDOW_PRESETS: [(u32, u32, &str); 4] = [
+    (1280, 720, "1280x720"),
+    (1280, 800, "1280x800"),
+    (1600, 900, "1600x900"),
+    (1920, 1080, "1920x1080"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellDetail {
+    Simple,
+    Standard,
+    High,
+}
+
+impl CellDetail {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            CellDetail::Simple => "simple",
+            CellDetail::Standard => "standard",
+            CellDetail::High => "high",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "simple" | "low" | "flat" | "0" => CellDetail::Simple,
+            "standard" | "medium" | "med" | "1" => CellDetail::Standard,
+            _ => CellDetail::High,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CellDetail::Simple => "Simple",
+            CellDetail::Standard => "Standard",
+            CellDetail::High => "High",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoodDetail {
+    Minimal,
+    Smooth,
+}
+
+impl FoodDetail {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            FoodDetail::Minimal => "minimal",
+            FoodDetail::Smooth => "smooth",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "dots" | "dot" | "simple" | "0" => FoodDetail::Minimal,
+            _ => FoodDetail::Smooth,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FoodDetail::Minimal => "Minimal Dots",
+            FoodDetail::Smooth => "Smooth Pellets",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsPreset {
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Custom,
+}
+
+impl GraphicsPreset {
+    pub const ALL_SELECTABLE: [GraphicsPreset; 4] = [
+        GraphicsPreset::Low,
+        GraphicsPreset::Medium,
+        GraphicsPreset::High,
+        GraphicsPreset::Ultra,
+    ];
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            GraphicsPreset::Low => "low",
+            GraphicsPreset::Medium => "medium",
+            GraphicsPreset::High => "high",
+            GraphicsPreset::Ultra => "ultra",
+            GraphicsPreset::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" | "max_fps" | "0" => Some(GraphicsPreset::Low),
+            "medium" | "med" | "1" => Some(GraphicsPreset::Medium),
+            "high" | "2" => Some(GraphicsPreset::High),
+            "ultra" | "3" => Some(GraphicsPreset::Ultra),
+            "custom" => Some(GraphicsPreset::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphicsPreset::Low => "Low (Max FPS)",
+            GraphicsPreset::Medium => "Medium",
+            GraphicsPreset::High => "High",
+            GraphicsPreset::Ultra => "Ultra",
+            GraphicsPreset::Custom => "Custom",
+        }
+    }
+}
+
+/// Purely visual rendering preferences (zero simulation or physics changes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisualSettings {
+    pub cell_detail: CellDetail,
+    pub show_tails_and_bridges: bool,
+    pub show_mutation_fx: bool,
+    pub food_detail: FoodDetail,
+    pub max_rendered_food: usize,
+    pub show_hud_stats: bool,
+}
+
+impl Default for VisualSettings {
+    fn default() -> Self {
+        Self {
+            cell_detail: CellDetail::High,
+            show_tails_and_bridges: true,
+            show_mutation_fx: true,
+            food_detail: FoodDetail::Smooth,
+            max_rendered_food: 40_000,
+            show_hud_stats: true,
+        }
+    }
+}
+
+impl VisualSettings {
+    /// Always-clear settings used only inside the Genome DNA editor preview box.
+    pub fn preview_default() -> Self {
+        Self {
+            cell_detail: CellDetail::High,
+            show_tails_and_bridges: true,
+            show_mutation_fx: false,
+            food_detail: FoodDetail::Smooth,
+            max_rendered_food: MAX_FOODS,
+            show_hud_stats: true,
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: GraphicsPreset) {
+        match preset {
+            GraphicsPreset::Low => {
+                self.cell_detail = CellDetail::Simple;
+                self.show_tails_and_bridges = false;
+                self.show_mutation_fx = false;
+                self.food_detail = FoodDetail::Minimal;
+                self.max_rendered_food = 10_000;
+            }
+            GraphicsPreset::Medium => {
+                self.cell_detail = CellDetail::Standard;
+                self.show_tails_and_bridges = true;
+                self.show_mutation_fx = false;
+                self.food_detail = FoodDetail::Minimal;
+                self.max_rendered_food = 25_000;
+            }
+            GraphicsPreset::High => {
+                self.cell_detail = CellDetail::High;
+                self.show_tails_and_bridges = true;
+                self.show_mutation_fx = true;
+                self.food_detail = FoodDetail::Smooth;
+                self.max_rendered_food = 40_000;
+            }
+            GraphicsPreset::Ultra => {
+                self.cell_detail = CellDetail::High;
+                self.show_tails_and_bridges = true;
+                self.show_mutation_fx = true;
+                self.food_detail = FoodDetail::Smooth;
+                self.max_rendered_food = MAX_FOODS;
+            }
+            GraphicsPreset::Custom => {}
+        }
+    }
+
+    pub fn detect_preset(self) -> GraphicsPreset {
+        match (
+            self.cell_detail,
+            self.show_tails_and_bridges,
+            self.show_mutation_fx,
+            self.food_detail,
+            self.max_rendered_food,
+        ) {
+            (CellDetail::Simple, false, false, FoodDetail::Minimal, 10_000) => GraphicsPreset::Low,
+            (CellDetail::Standard, true, false, FoodDetail::Minimal, 25_000) => GraphicsPreset::Medium,
+            (CellDetail::High, true, true, FoodDetail::Smooth, 40_000) => GraphicsPreset::High,
+            (CellDetail::High, true, true, FoodDetail::Smooth, MAX_FOODS) => GraphicsPreset::Ultra,
+            _ => GraphicsPreset::Custom,
+        }
+    }
+}
+
+/// Display + purely visual settings persisted to `./settings.toml` (plain key = value, no extra crates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppSettings {
+    pub fullscreen: bool,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub unlock_all_challenges: bool,
+    pub master_volume: f32,
+    pub sfx_volume: f32,
+    pub music_volume: f32,
+    pub visual: VisualSettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            window_width: 1280,
+            window_height: 800,
+            unlock_all_challenges: false,
+            master_volume: 1.0,
+            sfx_volume: 1.0,
+            music_volume: 0.65,
+            visual: VisualSettings::default(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load_from_disk() -> Self {
+        let mut s = Self::default();
+        let Ok(raw) = std::fs::read_to_string(SETTINGS_PATH) else {
+            return s;
+        };
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for line in raw.trim_start_matches('\u{FEFF}').lines() {
+            let clean = strip_setting_comment(line).trim();
+            if clean.is_empty() || clean.starts_with('[') {
+                continue;
+            }
+            if let Some((k, v)) = clean.split_once('=') {
+                pairs.push((
+                    k.trim().to_ascii_lowercase(),
+                    unquote_setting(v.trim()).to_string(),
+                ));
+            }
+        }
+        // Apply preset first so explicit per-key entries below override it cleanly.
+        for (k, v) in &pairs {
+            if k == "graphics_preset" {
+                if let Some(p) = GraphicsPreset::from_key(v) {
+                    if p != GraphicsPreset::Custom {
+                        s.visual.apply_preset(p);
+                    }
+                }
+            }
+        }
+        for (k, v) in &pairs {
+            match k.as_str() {
+                "fullscreen" => s.fullscreen = parse_bool_setting(v, s.fullscreen),
+                "window_width" => {
+                    if let Ok(w) = v.parse::<u32>() {
+                        s.window_width = w.clamp(640, 7680);
+                    }
+                }
+                "window_height" => {
+                    if let Ok(h) = v.parse::<u32>() {
+                        s.window_height = h.clamp(480, 4320);
+                    }
+                }
+                "cell_detail" => s.visual.cell_detail = CellDetail::from_key(v),
+                "show_tails_and_bridges" => {
+                    s.visual.show_tails_and_bridges =
+                        parse_bool_setting(v, s.visual.show_tails_and_bridges);
+                }
+                "show_mutation_fx" => {
+                    s.visual.show_mutation_fx = parse_bool_setting(v, s.visual.show_mutation_fx);
+                }
+                "food_detail" => s.visual.food_detail = FoodDetail::from_key(v),
+                "max_rendered_food" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        s.visual.max_rendered_food = n.min(MAX_FOODS);
+                    }
+                }
+                "show_hud_stats" => {
+                    s.visual.show_hud_stats = parse_bool_setting(v, s.visual.show_hud_stats);
+                }
+                "unlock_all_challenges" => {
+                    s.unlock_all_challenges = parse_bool_setting(v, s.unlock_all_challenges);
+                }
+                "master_volume" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        if val.is_finite() {
+                            s.master_volume = val.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                "sfx_volume" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        if val.is_finite() {
+                            s.sfx_volume = val.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                "music_volume" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        if val.is_finite() {
+                            s.music_volume = val.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save_to_disk(&self) -> Result<(), String> {
+        let content = format!(
+            "# Cell Lab (Rust) Settings\n\
+             fullscreen = {}\n\
+             window_width = {}\n\
+             window_height = {}\n\
+             graphics_preset = \"{}\"\n\
+             cell_detail = \"{}\"\n\
+             show_tails_and_bridges = {}\n\
+             show_mutation_fx = {}\n\
+             food_detail = \"{}\"\n\
+             max_rendered_food = {}\n\
+             show_hud_stats = {}\n\
+             unlock_all_challenges = {}\n\
+             master_volume = {:.2}\n\
+             sfx_volume = {:.2}\n\
+             music_volume = {:.2}\n",
+            self.fullscreen,
+            self.window_width.clamp(640, 7680),
+            self.window_height.clamp(480, 4320),
+            self.visual.detect_preset().as_key(),
+            self.visual.cell_detail.as_key(),
+            self.visual.show_tails_and_bridges,
+            self.visual.show_mutation_fx,
+            self.visual.food_detail.as_key(),
+            self.visual.max_rendered_food.min(MAX_FOODS),
+            self.visual.show_hud_stats,
+            self.unlock_all_challenges,
+            self.master_volume.clamp(0.0, 1.0),
+            self.sfx_volume.clamp(0.0, 1.0),
+            self.music_volume.clamp(0.0, 1.0),
+        );
+        std::fs::write(SETTINGS_PATH, content)
+            .map_err(|e| format!("Failed writing {}: {}", SETTINGS_PATH, e))
+    }
+}
+
+fn strip_setting_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn unquote_setting(s: &str) -> &str {
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn parse_bool_setting(s: &str, default: bool) -> bool {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+const DEVOR_EXTRA: f32 = 0.009;
+const GLUE_EXTRA: f32 = 0.012;
+const VIRO_EXTRA: f32 = 0.009;
+const NITRO_EXTRA: f32 = 0.024;
+const STEREO_EXTRA: f32 = 0.012;
+const SENSE_EXTRA: f32 = 0.006;
+const CILIO_EXTRA: f32 = 0.006;
+
+const COMMON_VERT: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform mat4 Model;
+uniform mat4 Projection;
+
+void main() {
+    uv = texcoord;
+    v_color = color0 / 255.0;
+    gl_Position = Projection * Model * vec4(position, 1.0);
+}
+"#;
+
+// Exact port of bg_frag.glsl wired to light_range, sun_angle, and light_amount
+const DISH_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dish_radius;
+uniform float u_light_range;
+uniform float u_sun_angle;
+uniform float u_light_amount;
+
+void main() {
+    vec2 p = (uv - 0.5) * 2.0 * 1.03;
+    float r2 = dot(p, p);
+    float r = sqrt(r2);
+    float px = max(u_pixel_world / max(u_dish_radius, 0.001), 0.00005);
+
+    // Match world.rs Photocyte lighting formula pixel-for-pixel
+    float z = clamp(u_light_range, 0.1, 2.0);
+    float z_eff = min(z, 1.0);
+    float boost = max(z - 1.0, 0.0);
+    vec2 sun_dir = vec2(cos(u_sun_angle), sin(u_sun_angle));
+
+    float clamped_r2 = min(r2, 1.0);
+    float ds = 1.0 + (1.0 - z_eff) * (1.0 - clamped_r2) / z_eff;
+    float py = dot(sun_dir, p);
+    float base_l = max((py * (1.0 - z_eff) + z_eff) / (ds * ds), 0.0);
+    float l = base_l * (1.0 + 0.5 * boost) * max(u_light_amount, 0.0);
+    vec3 dish_col = clamp(vec3(l * 0.50, l * 0.35, l * 0.25), 0.0, 1.0);
+
+    float inner_mask = 1.0 - smoothstep(1.0 - px, 1.0 + px * 0.5, r);
+    float rim = smoothstep(1.0 - px * 2.6, 1.0, r) * (1.0 - smoothstep(1.0, 1.0 + px * 2.8, r));
+
+    vec3 out_col = mix(dish_col, vec3(0.45, 0.47, 0.52), rim * 0.7);
+    float out_a = max(inner_mask, rim * 0.9);
+    if (out_a <= 0.003) discard;
+
+    gl_FragColor = vec4(out_col, out_a);
+}
+"#;
+
+// Single-pass GPU dish-clipped Air / Water Surface + Beer-Lambert Depth Falloff + God-Ray Sunbeams
+const DISH_HALF_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dish_radius;
+uniform float u_surface_y;
+uniform float u_surface_light;
+uniform float u_water_light_falloff;
+uniform float u_surface_wave;
+uniform float u_anim_time;
+uniform vec4 u_top_color;
+uniform vec4 u_bot_color;
+
+void main() {
+    vec2 p = (uv - 0.5) * 2.0 * 1.03;
+    float r = length(p);
+    float px = max(u_pixel_world / max(u_dish_radius, 0.001), 0.00005);
+    float inner_mask = 1.0 - smoothstep(1.0 - px * 2.0, 1.0 - px * 0.4, r);
+    if (inner_mask <= 0.003) discard;
+
+    // Active screen camera has -p.y at the top of the screen and +p.y at the bottom
+    float wy_up = -p.y * u_dish_radius;
+    float wave_offset = u_surface_wave * 0.018 * u_dish_radius * (
+        0.65 * sin(p.x * 11.0 + u_anim_time * 2.2)
+      + 0.35 * sin(p.x * 19.0 - u_anim_time * 3.1)
+    );
+    float eff_surface_y = u_surface_y + wave_offset;
+    float dy = wy_up - eff_surface_y;
+    float aa_y = max(u_pixel_world * 0.75, 0.00005);
+    float air_mix = smoothstep(-aa_y, aa_y, dy);
+
+    float sky_gain = 0.28 + 0.72 * min(u_surface_light, 1.0) + 0.22 * max(u_surface_light - 1.0, 0.0);
+    vec3 sky_rgb = clamp(u_top_color.rgb * sky_gain, 0.0, 1.0);
+
+    float depth = max(-dy, 0.0);
+    float falloff = max(u_water_light_falloff, 0.0);
+    float depth_light = clamp(u_surface_light * exp(-depth * falloff), 0.0, 2.0);
+
+    // Animated diagonal god-ray sunbeams piercing down from the sunlit water surface
+    float ray_coord = p.x * 7.5 + depth * 1.15 / max(u_dish_radius, 0.05);
+    float ray1 = 0.5 + 0.5 * sin(ray_coord * 2.1 + u_anim_time * 0.45);
+    float ray2 = 0.5 + 0.5 * sin(ray_coord * 3.7 - u_anim_time * 0.32 + 1.3);
+    float god_rays = pow(max(ray1 * ray2, 0.0001), 2.2) * exp(-depth * (0.85 + 0.55 * falloff));
+    float ray_strength = god_rays * clamp(u_surface_light, 0.0, 2.0) * 0.22 * (1.0 - air_mix);
+
+    vec3 abyss_col = vec3(0.05, 0.08, 0.20);
+    vec3 sunlit_water = clamp(u_bot_color.rgb * mix(0.68, 1.15, min(u_surface_light, 1.5) / 1.5), 0.0, 1.0);
+    float bright_w = clamp(depth_light, 0.0, 1.0);
+    vec3 water_rgb = mix(abyss_col, sunlit_water, pow(max(bright_w, 0.0001), 0.72));
+    if (depth_light > 1.0) {
+        water_rgb = mix(water_rgb, vec3(0.75, 0.85, 0.98), clamp((depth_light - 1.0) * 0.26, 0.0, 0.35));
+    }
+    water_rgb = clamp(water_rgb + vec3(0.55, 0.75, 0.98) * ray_strength, 0.0, 1.0);
+
+    vec3 zone_rgb = mix(water_rgb, sky_rgb, air_mix);
+    float zone_a = mix(u_bot_color.a, u_top_color.a, air_mix);
+    float surf_line = 1.0 - smoothstep(0.0, aa_y * 1.8, abs(dy));
+    float crest_alpha = clamp(0.24 + 0.14 * clamp(u_surface_light, 0.0, 1.5), 0.15, 0.45);
+    vec3 out_rgb = mix(zone_rgb, vec3(0.82, 0.85, 0.98), surf_line * crest_alpha);
+    float out_a = zone_a * inner_mask;
+    if (out_a <= 0.003) discard;
+
+    gl_FragColor = vec4(out_rgb, out_a);
+}
+"#;
+// Exact port of food_frag.glsl with soft anti-aliasing
+const FOOD_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_food_aa;
+
+void main() {
+    vec2 p = (uv - 0.5) * 2.0;
+    float d = length(p);
+    float aa = clamp(u_food_aa, 0.03, 0.40);
+    float mask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa * 0.25, d);
+    if (mask <= 0.003) discard;
+
+    gl_FragColor = vec4(v_color.rgb, v_color.a * mask);
+}
+"#;
+
+// Exact port of tail_frag.glsl sinusoidal flagellum whip
+const TAIL_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_tail_aa;
+uniform float u_dim_alpha;
+
+void main() {
+    const float END = 0.7;
+    const float R = 0.1;
+    const float TAIL_R = 4.0;
+
+    vec2 tp = vec2(uv.x * TAIL_R, (uv.y - 0.5) * 2.4);
+    float d = length(tp);
+    if (d < 0.955 || d > TAIL_R) discard;
+
+    float ww = (TAIL_R - tp.x) * 0.1 * max(0.0, d - 1.0);
+    float arg = -v_color.a * 6.2831853 + tp.x * 4.0;
+    float my = sin(arg) * ww;
+    float k = 4.0 * cos(arg) * ww;
+    float w = (1.0 - tp.x / (TAIL_R * END)) * 0.3 * (1.0 + 0.5 * k * k);
+    if (w < 0.0) w = 0.0;
+
+    if (d - 1.0 < R) {
+        float t_r = 1.0 - (d - 1.0) / R;
+        float sq = 1.0 - t_r * t_r;
+        if (sq > 0.0) {
+            w += R - R * sqrt(sq);
+        }
+    }
+
+    float edge_dist = abs(tp.y - my) - w;
+    float aa = clamp(u_tail_aa, 0.03, 0.25);
+    float alpha = 1.0 - smoothstep(-aa, aa * 0.5, edge_dist);
+    alpha *= smoothstep(0.955, 0.99, d);
+    if (alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Exact port of link_frag.glsl: black 3-strand hourglass adhesin bridges
+const ADHESIN_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_dim_alpha;
+
+void main() {
+    float lx = (uv.x - 0.5) * 2.0; // -1 at cell A, 0 at seam, +1 at cell B
+    float ly = (uv.y - 0.5) * 2.0; // -1..+1 across bond width
+    float ty = abs(lx);            // 0 at seam (darkest), 1 at cell anchors (pinched fade)
+    float tx = ly;
+    float denom = max(1.0 - ty, 0.08);
+    float atan_v = tx / denom;
+    float x = mix(atan_v, tx, 1.0 - clamp(abs(atan_v) * ty, 0.0, 1.0));
+    if (abs(x) >= 0.7) discard;
+
+    float st = fract(x * 3.0 - 0.3);
+    float fiber = smoothstep(0.0, 0.05, st) * (1.0 - smoothstep(0.35, 0.42, st));
+    float edge = 1.0 - smoothstep(0.62, 0.70, abs(x));
+    float a = clamp((ty - 1.0) * (ty - 1.0) + tx * tx - 0.1, 0.0, 1.0);
+    float alpha = a * fiber * edge * u_dim_alpha;
+    if (alpha <= 0.004) discard;
+
+    gl_FragColor = vec4(0.0, 0.0, 0.0, alpha);
+}
+"#;
+// Exact port of devor_frag.glsl (kill_frag.glsl): 19 sawtooth spikes around dark rim
+const DEVOR_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dim_alpha;
+
+void main() {
+    const float M_PI = 3.141592653589793;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.009;
+    const float N = 19.0;
+    const float NHAT = N / (2.0 * M_PI);
+    const float R = MAX_R * 0.04;
+    const float H = MAX_R * 0.30;
+    const float HW = MAX_R * 0.05;
+    const float X = HW + R * 0.84712708838;
+    const float X1 = X - R * 0.98639392383;
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float d = length(p) - cell_r;
+    if (d < -0.0005 || d > EXTRA) discard;
+
+    float a = 2.0 * fract(NHAT * atan(p.y, p.x));
+    if (a > 1.0) a = 2.0 - a;
+    float x = (1.0 - a) * cell_r * M_PI / N;
+
+    float h;
+    if (x < X1 || x > X) {
+        h = H * (1.0 - x / HW);
+    } else {
+        float dx = x - X;
+        h = R - sqrt(max(R * R - dx * dx, 0.0));
+    }
+
+    float aa = clamp(u_pixel_world * 1.05, 0.00012, 0.0022);
+    float alpha = 1.0 - smoothstep(h - aa * 0.5, h + aa * 0.5, d);
+    if (x > X && d > 0.0) alpha = 0.0;
+    if (alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Exact port of glue_frag.glsl: 33 sticky cilia hairs + translucent sticky outer halo
+const GLUE_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dim_alpha;
+
+void main() {
+    const float M_PI = 3.141592653589793;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.012;
+    const float N = 33.0;
+    const float NHAT = N / (2.0 * M_PI);
+    const float R = MAX_R * 0.02;
+    const float H = MAX_R * 0.40;
+    const float HW = MAX_R * 0.025;
+    const float X = HW + R * 0.93945122136;
+    const float X1 = X - R * 0.99805257848;
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float d = length(p) - cell_r;
+    if (d < -0.0005 || d > EXTRA) discard;
+
+    float a = 2.0 * fract(NHAT * atan(p.y, p.x));
+    if (a > 1.0) a = 2.0 - a;
+    float x = (1.0 - a) * cell_r * M_PI / N;
+
+    float h;
+    if (x < X1 || x > X) {
+        h = H * (1.0 - x / HW);
+    } else {
+        float dx = x - X;
+        h = R - sqrt(max(R * R - dx * dx, 0.0));
+    }
+
+    float aa = clamp(u_pixel_world * 1.05, 0.00012, 0.0022);
+    float tooth_alpha = 1.0 - smoothstep(h - aa * 0.5, h + aa * 0.5, d);
+    if (x > X && d > 0.0) tooth_alpha = 0.0;
+
+    if (tooth_alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, tooth_alpha * u_dim_alpha);
+}
+"#;
+
+// Exact port of viro_frag.glsl (virus_frag.glsl): 17 blunt square capsid prongs
+const VIRO_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dim_alpha;
+
+void main() {
+    const float M_PI = 3.141592653589793;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.009;
+    const float N = 17.0;
+    const float NHAT = N / (2.0 * M_PI);
+    const float R = MAX_R * 0.04;
+    const float H = MAX_R * 0.30;
+    const float HW = MAX_R * 0.04;
+    const float X = HW + R;
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float d = length(p) - cell_r;
+    if (d < -0.0005 || d > EXTRA) discard;
+
+    float a = 2.0 * fract(NHAT * atan(p.y, p.x));
+    if (a > 1.0) a = 2.0 - a;
+    float x = (1.0 - a) * cell_r * M_PI / N;
+
+    float aa = clamp(u_pixel_world * 1.05, 0.00012, 0.0022);
+    float h;
+    if (x < HW) {
+        h = H;
+    } else if (x > X) {
+        h = -aa;
+    } else {
+        float dx = x - X;
+        h = R - sqrt(max(R * R - dx * dx, 0.0));
+    }
+
+    float alpha = 1.0 - smoothstep(h - aa * 0.5, h + aa * 0.5, d);
+    if (alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Nitrocyte (min_frag.glsl): 5-fold conformally mapped Mandelbrot fractal fringe (36 iterations)
+const NITRO_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dim_alpha;
+
+float GiveCx(float x, float y) {
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float y2 = y * y;
+    float y3 = y2 * y;
+    float y4 = y2 * y2;
+    return (y4 - 4.0 * y3 + (2.0 * x2 + 2.0) * y2 + (4.0 - 4.0 * x2) * y + x4 + 6.0 * x2 - 3.0)
+         / (4.0 * y4 - 16.0 * y3 + (8.0 * x2 + 24.0) * y2 + (-16.0 * x2 - 16.0) * y + 4.0 * x4 + 8.0 * x2 + 4.0);
+}
+
+float GiveCy(float x, float y) {
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float y2 = y * y;
+    float y3 = y2 * y;
+    float y4 = y2 * y2;
+    return -(2.0 * x * y - 2.0 * x)
+          / (y4 - 4.0 * y3 + (2.0 * x2 + 6.0) * y2 + (-4.0 * x2 - 4.0) * y + x4 + 2.0 * x2 + 1.0);
+}
+
+void main() {
+    const float M_PI = 3.1415926535897932384626433832795;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.024;
+    const float N = 5.0;
+    const float NHAT = N / (2.0 * M_PI);
+    const int MAX_IT = 9;
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float r = length(p);
+    float d = r - cell_r;
+    if (d < -0.05 * cell_r || d > EXTRA) discard;
+
+    float a = 2.0 * fract(atan(p.y, p.x) * NHAT);
+    if (a > 1.0) a = 2.0 - a;
+    vec2 c = vec2(GiveCx(1.563 + a / 3.0, d * 20.0), GiveCy(1.563 + a / 3.0, d * 20.0));
+    vec2 z = c;
+    for (int i = 0; i < MAX_IT; i++) {
+        z = vec2(z.x * z.x - z.y * z.y, z.x * z.y * 2.0) + c;
+        z = vec2(z.x * z.x - z.y * z.y, z.x * z.y * 2.0) + c;
+        z = vec2(z.x * z.x - z.y * z.y, z.x * z.y * 2.0) + c;
+        z = vec2(z.x * z.x - z.y * z.y, z.x * z.y * 2.0) + c;
+        if (dot(z, z) > 4.0) z = vec2(2.0, 2.0);
+    }
+
+    if (dot(z, z) > 4.0) discard;
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, u_dim_alpha);
+}
+"#;
+
+// Stereocyte (stereo_frag.glsl): dual left/right sweeping stereo receptor lobes
+const STEREO_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dim_alpha;
+
+void main() {
+    const float M_PI = 3.141592653589793;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.012;
+    const float N = 2.0;
+    const float NHAT = N / (2.0 * M_PI);
+    const float SPIKES = 7.0;
+    const float D1_OVER_D2 = 1.075;
+    const float D2 = M_PI / (SPIKES - 1.0 + 2.0 * D1_OVER_D2);
+    const float D1 = D2 * D1_OVER_D2;
+    const float SPIKE_LEN = MAX_R * 0.40;
+    const float FACTOR = SPIKE_LEN / (1.0 / (D1 - D2) + 1.0 / (2.0 * D1 - D2 - (D1 - D2)));
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float d = length(p) - cell_r + 0.000002;
+    if (d < -0.0005 || d > EXTRA) discard;
+
+    float phi = atan(p.y, p.x);
+    float phif = floor(phi * NHAT) * (1.0 / NHAT);
+    float a = 2.0 * NHAT * (phi - phif);
+    float x = (1.0 - a) * cell_r * M_PI / N;
+    float angle = atan(max(d, 0.00001), abs(x));
+    if (angle > 0.5 * M_PI) angle = M_PI - angle;
+    if (angle > D1) angle = fract((angle - D1) / D2) * D2 + D1 - D2;
+
+    float denom1 = max(abs(angle), 0.005);
+    float denom2 = max(abs(2.0 * D1 - D2 - angle), 0.005);
+    float ml = min((1.0 / denom1 + 1.0 / denom2) * FACTOR, EXTRA);
+    float dist_lobe = sqrt(x * x + max(d, 0.0) * max(d, 0.0));
+    float aa = clamp(u_pixel_world * 1.05, 0.00012, 0.0020);
+    float alpha = 1.0 - smoothstep(ml - aa, ml + aa, dist_lobe);
+    if (alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Senseocyte (sense_frag.glsl): 9 omnidirectional radar receptor antennae
+const SENSE_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_dim_alpha;
+
+void main() {
+    const float M_PI = 3.141592653589793;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.006;
+    const float N = 9.0;
+    const float NHAT = N / (2.0 * M_PI);
+    const float SPIKES = 2.0;
+    const float D1_OVER_D2 = 1.075;
+    const float D2 = M_PI / (SPIKES - 1.0 + 2.0 * D1_OVER_D2);
+    const float D1 = D2 * D1_OVER_D2;
+    const float SPIKE_LEN = MAX_R * 0.20;
+    const float FACTOR = SPIKE_LEN / (1.0 / (D1 - D2) + 1.0 / (2.0 * D1 - D2 - (D1 - D2)));
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float d = length(p) - cell_r + 0.000002;
+    if (d < -0.0005 || d > EXTRA) discard;
+
+    float phi = atan(p.y, p.x);
+    float phif = floor(phi * NHAT) * (1.0 / NHAT);
+    float a = 2.0 * NHAT * (phi - phif);
+    float x = (1.0 - a) * cell_r * M_PI / N;
+    float angle = atan(max(d, 0.00001), abs(x));
+    if (angle > 0.5 * M_PI) angle = M_PI - angle;
+    if (angle > D1) angle = fract((angle - D1) / D2) * D2 + D1 - D2;
+
+    float denom1 = max(abs(angle), 0.005);
+    float denom2 = max(abs(2.0 * D1 - D2 - angle), 0.005);
+    float ml = min((1.0 / denom1 + 1.0 / denom2) * FACTOR, EXTRA);
+    float dist_lobe = sqrt(x * x + max(d, 0.0) * max(d, 0.0));
+    float aa = clamp(u_pixel_world * 1.05, 0.00012, 0.0018);
+    float alpha = 1.0 - smoothstep(ml - aa, ml + aa, dist_lobe);
+    if (alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Ciliocyte (tax_frag.glsl): animated peripheral cilia wave around cell membrane
+const CILIO_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_time;
+uniform float u_dim_alpha;
+uniform vec2 u_cilia_phase;
+
+void main() {
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float EXTRA = 0.006;
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float quad_r = cell_r + EXTRA;
+    vec2 p = (uv - 0.5) * 2.0 * quad_r;
+    float r = length(p);
+    float d = r - cell_r;
+    if (d < -0.0005 || d > EXTRA) discard;
+
+    vec2 ntp = p / max(r, 0.0001);
+    float d12 = max((ntp.x - 1.0) * (ntp.x - 1.0) + ntp.y * ntp.y, 0.005);
+    float d22 = max((ntp.x + 1.0) * (ntp.x + 1.0) + ntp.y * ntp.y, 0.005);
+    float phase = (ntp.y > 0.0) ? u_cilia_phase.x : u_cilia_phase.y;
+    float w = abs(sin(log(d12 / d22) * 6.66 + phase)) * 0.075 * sqrt(d12 * d22) * cell_r;
+
+    float aa = clamp(u_pixel_world * 1.05, 0.00012, 0.0018);
+    float alpha = 1.0 - smoothstep(w - aa, w + aa, d);
+    if (alpha <= 0.004) discard;
+
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(v_color.rgb * 0.5 * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Unified cell body shader matching all Android Cell Lab body shaders 1:1
+const CELL_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_pixel_world;
+uniform float u_cell_kind;
+uniform float u_time;
+uniform float u_dim_alpha;
+uniform vec2 u_aux;
+
+void main() {
+    const float M_PI = 3.141592653589793;
+    const float MIN_R = 0.013416408;
+    const float MAX_R = 0.03;
+    const float NR = 0.005;
+    const float EW = 0.002;
+
+    float cell_r = mix(MIN_R, MAX_R, v_color.a);
+    float lipid_fill = 0.0;
+    if (u_cell_kind > 3.5 && u_cell_kind < 4.5) {
+        if (v_color.a <= 0.5) {
+            cell_r = mix(MIN_R, MAX_R, v_color.a * 2.0);
+            lipid_fill = 0.0;
+        } else {
+            cell_r = MAX_R;
+            lipid_fill = (v_color.a - 0.5) * 2.0;
+        }
+    }
+
+    vec2 p = (uv - 0.5) * 2.0 * cell_r;
+    float r = length(p);
+    float aa = clamp(u_pixel_world * 1.15, 0.00012, cell_r * 0.42);
+
+    float outer_alpha = 1.0 - smoothstep(cell_r - aa * 0.6, cell_r + aa * 0.6, r);
+    if (outer_alpha <= 0.003) discard;
+
+    float mem_mix = smoothstep(cell_r - EW - aa, cell_r - EW + aa * 0.5, r);
+    float nuc_mix = 1.0 - smoothstep(NR - aa, NR + aa, r);
+    float solid_mix = clamp(max(mem_mix, nuc_mix), 0.0, 1.0);
+
+    vec3 col_cyto = v_color.rgb;
+    vec3 col_dark = v_color.rgb * 0.5;
+    float cyto_alpha = 0.5;
+
+    if (u_cell_kind > 10.5) {
+        // Gamete (gamete_frag.glsl): haploid half-nucleus + scalloped 7-lobe membrane (5.0 amp), cyto 0.4
+        vec2 stc = p / max(cell_r, 0.00001);
+        float a = stc.x;
+        float b = stc.y;
+        float a2 = a * a;
+        float a3 = a2 * a;
+        float a5 = a3 * a2;
+        float a7 = a5 * a2;
+        float b2 = b * b;
+        float b4 = b2 * b2;
+        float b6 = b4 * b2;
+        float w7 = (a7 - 21.0 * a5 * b2 + 35.0 * a3 * b4 - 7.0 * a * b6);
+        float ew_g = EW * (1.1 + 5.0 * min(w7 * w7, 1.0));
+        float g_mem = smoothstep(cell_r - ew_g - aa, cell_r - ew_g + aa * 0.5, r);
+        float half_nuc = nuc_mix * (1.0 - smoothstep(-aa * 0.5, aa * 0.5, p.x));
+        solid_mix = clamp(max(g_mem, half_nuc), 0.0, 1.0);
+        cyto_alpha = 0.4;
+    } else if (u_cell_kind > 9.5) {
+        // Secrocyte (ves_frag.glsl): hexagonal secretory vesicle rings driven by tail_phase
+        cyto_alpha = 0.5;
+        if (r > NR) {
+            float ves_t = (u_aux.x > -0.5) ? u_aux.x : u_time;
+            float ratio = 2.0 * sin(M_PI / 3.0);
+            float iN = 9.0 * ratio * 0.5 / M_PI;
+            float r_safe = max(r, NR + 0.0005);
+            float rho = log(max(r_safe / max(cell_r, 0.001), 0.01)) * iN - 0.2 * ves_t;
+            float theta = atan(p.x, p.y) / ratio * iN;
+            vec2 q1 = vec2(fract(rho), fract(theta) * ratio) - vec2(0.5, 0.5 * ratio);
+            vec2 q2 = vec2(fract(rho - 0.5), fract(theta - 0.5) * ratio) - vec2(0.5, 0.5 * ratio);
+            float minr = min(dot(q1, q1), dot(q2, q2));
+            float l2 = 0.20;
+            float comp = max(l2 - 0.056 / max(r_safe / 0.02, 0.25), 0.0);
+            if (minr < l2 * l2) {
+                if (minr < comp * comp) {
+                    cyto_alpha = 0.0;
+                } else {
+                    col_cyto = col_dark;
+                    cyto_alpha = 1.0;
+                }
+                solid_mix = nuc_mix;
+            }
+        }
+    } else if (u_cell_kind > 8.5) {
+        // Stemocyte (stem_frag.glsl): live dual red/blue core lobes from stem signals
+        cyto_alpha = 0.5;
+        if (r > NR && r < cell_r - EW) {
+            float r_safe = max(r, NR + 0.0008);
+            float rho = log(max((cell_r - NR) / (r_safe - NR), 0.01));
+            float theta = atan(p.x, p.y);
+            float r1 = u_aux.x;
+            float r2 = u_aux.y;
+            vec2 q2 = vec2(rho - r2, theta);
+            float a_s = (theta > 0.0) ? (theta - M_PI) : (theta + M_PI);
+            vec2 q1 = vec2(rho - r1, a_s);
+            if (r1 > 0.001 && dot(q1, q1) < r1 * r1) {
+                col_cyto = v_color.rgb * 0.75 + vec3(0.30, 0.0, 0.0);
+                cyto_alpha = 1.0;
+            } else if (r2 > 0.001 && dot(q2, q2) < r2 * r2) {
+                col_cyto = v_color.rgb * 0.75 + vec3(0.0, 0.0, 0.30);
+                cyto_alpha = 1.0;
+            }
+        }
+    } else if (u_cell_kind > 7.5) {
+        // Myocyte (muscle_frag.glsl): live contracted/bent striated muscle fibers
+        cyto_alpha = 0.5;
+        if (r > NR && r < cell_r - EW) {
+            float inner_r = max(cell_r - EW, NR + 0.001);
+            float bend = clamp(u_aux.y, -1.0, 1.0) * 0.7;
+            float sc = (1.0 - 0.4 * clamp(u_aux.x, -0.5, 0.5)) / sqrt(max(1.0 - bend * bend, 0.05));
+            float x1 = (p.x / inner_r) * sc;
+            float y1 = ((p.y / inner_r) + bend) * sc;
+            float x2 = (atan(2.0 * y1, 1.0 - x1 * x1 - y1 * y1) - 2.0 * bend * sc) / max(1.0 - 1.5 * bend * bend, 0.05);
+            float num = max((x1 - 1.0) * (x1 - 1.0) + y1 * y1, 0.001);
+            float den = max((x1 + 1.0) * (x1 + 1.0) + y1 * y1, 0.001);
+            float y2 = -0.5 * log(num / den);
+            float factor = 4.2 * 2.0 / M_PI;
+            float v = fract(clamp(x2 * factor, -4.0, 4.0));
+            float w = abs(sin(2.0 * y2 * factor)) * 0.10;
+            if (v > 0.30 - w && v < 0.70 + w) {
+                col_cyto = v_color.rgb * 0.75;
+                cyto_alpha = 1.0;
+            }
+        }
+    } else if (u_cell_kind > 6.5) {
+        // Neurocyte / Senseocyte / Stereocyte (nerve_frag.glsl): 6-lobe live S1/S2 star
+        cyto_alpha = 0.5;
+        if (r > NR) {
+            float rho = (r - NR) / max(cell_r - NR - EW, 0.001) - 0.5;
+            float theta = atan(p.x, p.y) * (6.0 * 0.5 / M_PI);
+            float part = floor(theta);
+            vec2 q1 = vec2(rho, (theta - part - 0.5) * 2.0);
+            float minr = dot(q1, q1);
+            float l2 = 0.40;
+            float comp = max(l2 - 0.056 / max(r / 0.02, 0.25), 0.0);
+            if (minr < l2 * l2) {
+                if (minr < comp * comp) {
+                    float mpart = mod(part, 2.0);
+                    if (mpart < 0.5) {
+                        float f = u_aux.x;
+                        col_cyto = (f > 0.0) ? vec3(0.83, 0.70, 0.0) : vec3(0.83, 0.0, 0.70);
+                        cyto_alpha = abs(f);
+                    } else {
+                        float f = u_aux.y;
+                        col_cyto = (f > 0.0) ? vec3(0.42, 0.70, 1.0) : vec3(0.70, 1.0, 0.42);
+                        cyto_alpha = abs(f);
+                    }
+                } else {
+                    col_cyto = col_dark;
+                    cyto_alpha = 1.0;
+                }
+                solid_mix = nuc_mix;
+            }
+        }
+    } else if (u_cell_kind > 5.5) {
+        // Virocyte body uses plain cell_frag.glsl (prongs drawn by virus_frag.glsl overlay)
+        cyto_alpha = 0.5;
+    } else if (u_cell_kind > 4.5) {
+        // Buoyocyte (buoy_frag.glsl): eccentric nucleus + exact analytical-gradient gas vacuole
+        vec2 stc = p / max(cell_r, 0.00001);
+        vec2 nuc_off = p - vec2(0.55 * cell_r, 0.0);
+        float buoy_nuc = 1.0 - smoothstep(NR - aa, NR + aa, length(nuc_off));
+        cyto_alpha = 0.4;
+        solid_mix = clamp(max(mem_mix, buoy_nuc), 0.0, 1.0);
+        if (length(nuc_off) > NR && r < cell_r - EW) {
+            const float pos = -0.6;
+            const float amount = 0.1;
+            float x = stc.x;
+            float y = stc.y;
+            float dx_p = pos + x;
+            float xy2 = max(x * x + y * y, 0.0001);
+            float len_xy = sqrt(xy2);
+            float pxy2 = max(dx_p * dx_p + y * y, 0.004);
+            float r_vac = len_xy + amount / pxy2;
+            if (r_vac < 0.9) {
+                float gx = x / len_xy - (2.0 * amount * dx_p) / (pxy2 * pxy2);
+                float gy = y * (1.0 / len_xy - (2.0 * amount) / (pxy2 * pxy2));
+                float grad = sqrt(gx * gx + gy * gy);
+                float inner = 0.9 - 0.08 * grad;
+                if (r_vac < inner) {
+                    vec2 dir1 = p / max(cell_r, 0.0001) + vec2(0.3, 0.0);
+                    float bdot = length(fract(dir1 * 4.5) - 0.5);
+                    float lace = 1.0 - smoothstep(0.22, 0.28, bdot);
+                    col_cyto = v_color.rgb * 0.75;
+                    cyto_alpha = 0.7 * lace;
+                } else {
+                    col_cyto = col_dark;
+                    cyto_alpha = 1.0;
+                }
+            }
+        }
+    } else if (u_cell_kind > 3.5) {
+        // Lipocyte (lip_frag.glsl): exact lipid droplet color & srr < 0.3 + 0.7 * fill
+        cyto_alpha = 0.5;
+        float inner_r = max(cell_r - EW, NR + 0.001);
+        float lip_r = inner_r * sqrt(clamp(0.3 + 0.7 * lipid_fill, 0.0, 1.0));
+        float lip_mix = 1.0 - smoothstep(lip_r - aa, lip_r + aa, r);
+        vec3 lip_col = vec3(0.55, 0.40, 0.30) * 0.7 + v_color.rgb * 0.3;
+        col_cyto = mix(col_cyto, lip_col, lip_mix);
+        cyto_alpha = mix(0.5, 1.0, lip_mix);
+    } else if (u_cell_kind > 2.5) {
+        // Keratinocyte (ker_frag.glsl): exact EW=0.002 double rim
+        float inner_ring = smoothstep(cell_r - 3.0 * EW - aa, cell_r - 3.0 * EW + aa * 0.5, r)
+                         * (1.0 - smoothstep(cell_r - 2.0 * EW - aa * 0.5, cell_r - 2.0 * EW + aa, r));
+        solid_mix = clamp(max(max(mem_mix, inner_ring), nuc_mix), 0.0, 1.0);
+        cyto_alpha = 0.5;
+    } else if (u_cell_kind > 1.5) {
+        // Photocyte (photo_frag.glsl): dual counter-rotating green chloroplast speckles, cyto 0.4
+        cyto_alpha = 0.4;
+        if (r > NR && r < cell_r - EW) {
+            vec2 stc = p / max(cell_r, 0.0001);
+            float ca1 = cos(0.35 * u_time);
+            float sa1 = sin(0.35 * u_time);
+            float ca2 = cos(-0.27 * u_time);
+            float sa2 = sin(-0.27 * u_time);
+            vec2 q1 = mat2(ca1, -sa1, sa1, ca1) * stc * 4.2;
+            vec2 q2 = mat2(ca2, -sa2, sa2, ca2) * stc * 4.2 + vec2(0.47, 0.31);
+            float d_c1 = length(fract(q1) - 0.5);
+            float d_c2 = length(fract(q2) - 0.5);
+            float dot_mask = max(1.0 - smoothstep(0.18, 0.25, d_c1), 1.0 - smoothstep(0.18, 0.25, d_c2));
+            col_cyto = mix(col_cyto, vec3(0.0, 0.6, 0.1), dot_mask);
+            cyto_alpha = mix(0.4, 1.0, dot_mask);
+        }
+    }
+
+    vec3 rgb = mix(col_cyto, col_dark, solid_mix);
+    float alpha = mix(cyto_alpha, 1.0, solid_mix) * outer_alpha;
+    float dim_rgb = mix(0.40, 1.0, u_dim_alpha);
+
+    gl_FragColor = vec4(rgb * dim_rgb, alpha * u_dim_alpha);
+}
+"#;
+
+// Fast flat/minimal cell disk shader for CellDetail::Simple (Max FPS on weak GPUs)
+const SIMPLE_CELL_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+varying vec2 uv;
+varying vec4 v_color;
+
+uniform float u_dim_alpha;
+
+void main() {
+    vec2 p = (uv - 0.5) * 2.0;
+    float r2 = dot(p, p);
+    if (r2 > 1.0) discard;
+
+    float rim = step(0.74, r2);
+    vec3 rgb = mix(v_color.rgb, v_color.rgb * 0.55, rim);
+    float alpha = mix(0.88, 1.0, rim) * u_dim_alpha;
+    float dim_rgb = mix(0.45, 1.0, u_dim_alpha);
+    gl_FragColor = vec4(rgb * dim_rgb, alpha);
+}
+"#;
+
+#[derive(Clone, Copy)]
+enum CellAuxMode {
+    Fixed([f32; 2]),
+    Nerve,
+    Muscle,
+    Stem,
+    Secro,
+}
+#[derive(Clone, Copy)]
+enum HighlightPass<'a> {
+    All,
+    DimmedExcept(&'a HashSet<usize>),
+    OnlyMatching(&'a HashSet<usize>),
+}
+
+impl<'a> HighlightPass<'a> {
+    #[inline]
+    fn matches_cell(self, cell: &Cell) -> bool {
+        let ptr = Arc::as_ptr(&cell.genome) as usize;
+        match self {
+            HighlightPass::All => true,
+            HighlightPass::DimmedExcept(targets) => !targets.contains(&ptr),
+            HighlightPass::OnlyMatching(targets) => targets.contains(&ptr),
+        }
+    }
+
+    #[inline]
+    fn matches_bridge(self, a: &Cell, b: &Cell) -> bool {
+        let pa = Arc::as_ptr(&a.genome) as usize;
+        let pb = Arc::as_ptr(&b.genome) as usize;
+        match self {
+            HighlightPass::All => true,
+            HighlightPass::DimmedExcept(targets) => !targets.contains(&pa) && !targets.contains(&pb),
+            HighlightPass::OnlyMatching(targets) => targets.contains(&pa) || targets.contains(&pb),
+        }
+    }
+}
+
+pub struct Renderer {
+    white_tex: Texture2D,
+    dish_material: Material,
+    dish_half_material: Material,
+    food_material: Material,
+    tail_material: Material,
+    adhesin_material: Material,
+    devor_material: Material,
+    glue_material: Material,
+    viro_material: Material,
+    nitro_material: Material,
+    stereo_material: Material,
+    sense_material: Material,
+    cilio_material: Material,
+    cell_material: Material,
+    visible_all: Vec<usize>,
+    visible_phago_like: Vec<usize>,
+    visible_flagello: Vec<usize>,
+    visible_photo: Vec<usize>,
+    visible_keratino: Vec<usize>,
+    visible_lipo: Vec<usize>,
+    visible_buoy: Vec<usize>,
+    visible_viro: Vec<usize>,
+    visible_neural: Vec<usize>,
+    visible_myo: Vec<usize>,
+    visible_stem: Vec<usize>,
+    visible_secro: Vec<usize>,
+    visible_gamete: Vec<usize>,
+    visible_devor: Vec<usize>,
+    visible_glue: Vec<usize>,
+    visible_nitro: Vec<usize>,
+    visible_stereo: Vec<usize>,
+    visible_sense: Vec<usize>,
+    visible_cilio: Vec<usize>,
+    active_mut_anchors: Vec<(f32, f32, f32, f32, usize)>,
+    active_mut_lookup: HashMap<u64, Option<(f32, f32, f32)>>,
+    lighting_shadow_mat: Option<Material>,
+    lighting_alpha_mat: Option<Material>,
+    lighting_glow_mat: Option<Material>,
+    lighting_shader_rev: u64,
+    lighting_failed_rev: Option<u64>,
+    shadow_rt: Option<RenderTarget>,
+    shadow_rt_size: (u32, u32),
+    simple_cell_material: Material,
+    visual_settings: VisualSettings,
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        let white_tex = Texture2D::from_rgba8(1, 1, &[255, 255, 255, 255]);
+        white_tex.set_filter(FilterMode::Linear);
+
+        let alpha_pipeline = PipelineParams {
+            color_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            ..Default::default()
+        };
+
+        let load_overlay = |frag: &str, name: &str| {
+            load_material(
+                ShaderSource::Glsl {
+                    vertex: COMMON_VERT,
+                    fragment: frag,
+                },
+                MaterialParams {
+                    pipeline_params: alpha_pipeline,
+                    uniforms: vec![
+                        UniformDesc::new("u_pixel_world", UniformType::Float1),
+                        UniformDesc::new("u_dim_alpha", UniformType::Float1),
+                    ],
+                    textures: vec![],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{} shader failed: {:?}", name, e))
+        };
+
+        let dish_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: DISH_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![
+                    UniformDesc::new("u_pixel_world", UniformType::Float1),
+                    UniformDesc::new("u_dish_radius", UniformType::Float1),
+                    UniformDesc::new("u_light_range", UniformType::Float1),
+                    UniformDesc::new("u_sun_angle", UniformType::Float1),
+                    UniformDesc::new("u_light_amount", UniformType::Float1),
+                ],
+                textures: vec![],
+            },
+        )
+        .expect("dish shader failed");
+
+        let dish_half_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: DISH_HALF_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![
+                    UniformDesc::new("u_pixel_world", UniformType::Float1),
+                    UniformDesc::new("u_dish_radius", UniformType::Float1),
+                    UniformDesc::new("u_surface_y", UniformType::Float1),
+                    UniformDesc::new("u_surface_light", UniformType::Float1),
+                    UniformDesc::new("u_water_light_falloff", UniformType::Float1),
+                    UniformDesc::new("u_surface_wave", UniformType::Float1),
+                    UniformDesc::new("u_anim_time", UniformType::Float1),
+                    UniformDesc::new("u_top_color", UniformType::Float4),
+                    UniformDesc::new("u_bot_color", UniformType::Float4),
+                ],
+                textures: vec![],
+            },
+        )
+        .expect("dish_half shader failed");
+
+        let food_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: FOOD_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![UniformDesc::new("u_food_aa", UniformType::Float1)],
+                textures: vec![],
+            },
+        )
+        .expect("food shader failed");
+
+        let tail_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: TAIL_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![
+                    UniformDesc::new("u_tail_aa", UniformType::Float1),
+                    UniformDesc::new("u_dim_alpha", UniformType::Float1),
+                ],
+                textures: vec![],
+            },
+        )
+        .expect("tail shader failed");
+
+        let adhesin_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: ADHESIN_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![UniformDesc::new("u_dim_alpha", UniformType::Float1)],
+                textures: vec![],
+            },
+        )
+        .expect("adhesin shader failed");
+
+        let devor_material = load_overlay(DEVOR_FRAG, "devor");
+        let glue_material = load_overlay(GLUE_FRAG, "glue");
+        let viro_material = load_overlay(VIRO_FRAG, "viro");
+        let nitro_material = load_overlay(NITRO_FRAG, "nitro");
+        let stereo_material = load_overlay(STEREO_FRAG, "stereo");
+        let sense_material = load_overlay(SENSE_FRAG, "sense");
+
+        let cilio_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: CILIO_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![
+                    UniformDesc::new("u_pixel_world", UniformType::Float1),
+                    UniformDesc::new("u_time", UniformType::Float1),
+                    UniformDesc::new("u_dim_alpha", UniformType::Float1),
+                    UniformDesc::new("u_cilia_phase", UniformType::Float2),
+                ],
+                textures: vec![],
+            },
+        )
+        .expect("cilio shader failed");
+
+        let cell_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: CELL_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![
+                    UniformDesc::new("u_pixel_world", UniformType::Float1),
+                    UniformDesc::new("u_cell_kind", UniformType::Float1),
+                    UniformDesc::new("u_time", UniformType::Float1),
+                    UniformDesc::new("u_dim_alpha", UniformType::Float1),
+                    UniformDesc::new("u_aux", UniformType::Float2),
+                ],
+                textures: vec![],
+            },
+        )
+        .expect("cell shader failed");
+
+        let simple_cell_material = load_material(
+            ShaderSource::Glsl { vertex: COMMON_VERT, fragment: SIMPLE_CELL_FRAG },
+            MaterialParams {
+                pipeline_params: alpha_pipeline,
+                uniforms: vec![UniformDesc::new("u_dim_alpha", UniformType::Float1)],
+                textures: vec![],
+            },
+        )
+        .expect("simple cell shader failed");
+
+        Self {
+            white_tex,
+            dish_material,
+            dish_half_material,
+            food_material,
+            tail_material,
+            adhesin_material,
+            devor_material,
+            glue_material,
+            viro_material,
+            nitro_material,
+            stereo_material,
+            sense_material,
+            cilio_material,
+            cell_material,
+            visible_all: Vec::with_capacity(8192),
+            visible_phago_like: Vec::with_capacity(8192),
+            visible_flagello: Vec::with_capacity(4096),
+            visible_photo: Vec::with_capacity(4096),
+            visible_keratino: Vec::with_capacity(2048),
+            visible_lipo: Vec::with_capacity(2048),
+            visible_buoy: Vec::with_capacity(2048),
+            visible_viro: Vec::with_capacity(1024),
+            visible_neural: Vec::with_capacity(1024),
+            visible_myo: Vec::with_capacity(1024),
+            visible_stem: Vec::with_capacity(1024),
+            visible_secro: Vec::with_capacity(1024),
+            visible_gamete: Vec::with_capacity(1024),
+            visible_devor: Vec::with_capacity(1024),
+            visible_glue: Vec::with_capacity(1024),
+            visible_nitro: Vec::with_capacity(1024),
+            visible_stereo: Vec::with_capacity(1024),
+            visible_sense: Vec::with_capacity(1024),
+            visible_cilio: Vec::with_capacity(1024),
+            active_mut_anchors: Vec::with_capacity(128),
+            active_mut_lookup: HashMap::with_capacity(128),
+            lighting_shadow_mat: None,
+            lighting_alpha_mat: None,
+            lighting_glow_mat: None,
+            lighting_shader_rev: 0,
+            lighting_failed_rev: None,
+            shadow_rt: None,
+            shadow_rt_size: (0, 0),
+            simple_cell_material,
+            visual_settings: VisualSettings::default(),
+        }
+    }
+
+    /// Loads or releases the active visual lighting mod shader (0 GPU memory when disabled).
+    pub fn sync_lighting_mod(&mut self, shader_and_rev: Option<(&str, u64)>) {
+        let Some((frag_src, rev)) = shader_and_rev else {
+            if self.lighting_shadow_mat.is_some()
+                || self.lighting_alpha_mat.is_some()
+                || self.lighting_glow_mat.is_some()
+                || self.shadow_rt.is_some()
+            {
+                self.lighting_shadow_mat = None;
+                self.lighting_alpha_mat = None;
+                self.lighting_glow_mat = None;
+                self.lighting_shader_rev = 0;
+                self.lighting_failed_rev = None;
+                self.shadow_rt = None;
+                self.shadow_rt_size = (0, 0);
+            }
+            return;
+        };
+
+        if (self.lighting_shadow_mat.is_some()
+            && self.lighting_alpha_mat.is_some()
+            && self.lighting_glow_mat.is_some()
+            && self.lighting_shader_rev == rev)
+            || self.lighting_failed_rev == Some(rev)
+        {
+            return;
+        }
+
+        let make_uniforms = || {
+            vec![
+                UniformDesc::new("u_pass", UniformType::Float1),
+                UniformDesc::new("u_shadow_darkness", UniformType::Float1),
+                UniformDesc::new("u_shadow_softness", UniformType::Float1),
+                UniformDesc::new("u_light_shafts", UniformType::Float1),
+                UniformDesc::new("u_bloom", UniformType::Float1),
+                UniformDesc::new("u_bloom_radius", UniformType::Float1),
+                UniformDesc::new("u_signal_glow", UniformType::Float1),
+                UniformDesc::new("u_quality", UniformType::Float1),
+                UniformDesc::new("u_sun_dir", UniformType::Float2),
+                UniformDesc::new("u_texel_size", UniformType::Float2),
+                UniformDesc::new("u_time", UniformType::Float1),
+                UniformDesc::new("u_dish_center_uv", UniformType::Float2),
+                UniformDesc::new("u_dish_radius_uv", UniformType::Float2),
+                UniformDesc::new("u_ribbon_pad", UniformType::Float1),
+                UniformDesc::new("u_cell_weight", UniformType::Float1),
+            ]
+        };
+
+        let load_variant = |blend: BlendState| {
+            load_material(
+                ShaderSource::Glsl {
+                    vertex: COMMON_VERT,
+                    fragment: frag_src,
+                },
+                MaterialParams {
+                    pipeline_params: PipelineParams {
+                        color_blend: Some(blend),
+                        ..Default::default()
+                    },
+                    uniforms: make_uniforms(),
+                    textures: vec![],
+                },
+            )
+        };
+
+        let shadow_blend = BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One);
+        let alpha_blend = BlendState::new(
+            Equation::Add,
+            BlendFactor::Value(BlendValue::SourceAlpha),
+            BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+        );
+        let glow_blend = BlendState::new(
+            Equation::Add,
+            BlendFactor::Value(BlendValue::SourceAlpha),
+            BlendFactor::One,
+        );
+
+        match (
+            load_variant(shadow_blend),
+            load_variant(alpha_blend),
+            load_variant(glow_blend),
+        ) {
+            (Ok(s_mat), Ok(a_mat), Ok(g_mat)) => {
+                self.lighting_shadow_mat = Some(s_mat);
+                self.lighting_alpha_mat = Some(a_mat);
+                self.lighting_glow_mat = Some(g_mat);
+                self.lighting_shader_rev = rev;
+                self.lighting_failed_rev = None;
+            }
+            (r1, r2, r3) => {
+                eprintln!(
+                    "Visual mod shader compile failed (rev {}): shadow={:?} alpha={:?} glow={:?}",
+                    rev,
+                    r1.err(),
+                    r2.err(),
+                    r3.err()
+                );
+                self.lighting_shadow_mat = None;
+                self.lighting_alpha_mat = None;
+                self.lighting_glow_mat = None;
+                self.lighting_failed_rev = Some(rev);
+                self.shadow_rt = None;
+                self.shadow_rt_size = (0, 0);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_visual_settings(&mut self, settings: VisualSettings) {
+        self.visual_settings = settings;
+    }
+
+    #[inline]
+    pub fn visual_settings(&self) -> VisualSettings {
+        self.visual_settings
+    }
+
+    /// Drops resizable offscreen render targets so they rebuild cleanly after fullscreen/resize transitions.
+    pub fn invalidate_render_targets(&mut self) {
+        self.shadow_rt = None;
+        self.shadow_rt_size = (0, 0);
+    }
+
+    pub fn draw_world(
+        &mut self,
+        world: &World,
+        view_min: Vec2,
+        view_max: Vec2,
+        px_per_world: f32,
+    ) -> usize {
+        self.draw_world_highlighted(world, view_min, view_max, px_per_world, None)
+    }
+
+    pub fn draw_world_highlighted(
+        &mut self,
+        world: &World,
+        view_min: Vec2,
+        view_max: Vec2,
+        px_per_world: f32,
+        highlighted_species: Option<&HashSet<usize>>,
+    ) -> usize {
+        self.draw_world_highlighted_with_lighting(
+            world,
+            None,
+            view_min,
+            view_max,
+            px_per_world,
+            highlighted_species,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_world_highlighted_with_lighting(
+        &mut self,
+        world: &World,
+        active_cam: Option<&Camera2D>,
+        view_min: Vec2,
+        view_max: Vec2,
+        px_per_world: f32,
+        highlighted_species: Option<&HashSet<usize>>,
+        lighting: Option<&LightingConfig>,
+    ) -> usize {
+        self.draw_world_highlighted_with_lighting_and_mod_draw(
+            world,
+            active_cam,
+            view_min,
+            view_max,
+            px_per_world,
+            highlighted_species,
+            lighting,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_world_highlighted_with_lighting_and_mod_draw(
+        &mut self,
+        world: &World,
+        active_cam: Option<&Camera2D>,
+        view_min: Vec2,
+        view_max: Vec2,
+        px_per_world: f32,
+        highlighted_species: Option<&HashSet<usize>>,
+        lighting: Option<&LightingConfig>,
+        mod_draw_cmds: &[LuaDrawCommand],
+    ) -> usize {
+        let px_world = 1.0 / px_per_world.max(1e-4);
+        let dish_r = world.config.dish_radius.max(0.01) as f32;
+        let max_cell_px = (MAX_R as f32) * px_per_world;
+        let u_time = world.time as f32;
+        let (display_light, display_sun) = if let Some(lcfg) = lighting {
+            let dl = if lcfg.shadow_darkness > 0.001 || lcfg.light_shafts > 0.001 {
+                (world.config.light_amount as f32).max(0.85)
+            } else {
+                world.config.light_amount as f32
+            };
+            (dl, lcfg.effective_sun_angle(world.config.sun_angle))
+        } else {
+            (world.config.light_amount as f32, world.config.sun_angle as f32)
+        };
+
+        // 1. Petri dish lit laboratory interior + rim scaled to active radius and sun lighting
+        let dish_quad_r = dish_r * 1.03;
+        gl_use_material(&self.dish_material);
+        self.dish_material.set_uniform("u_pixel_world", px_world);
+        self.dish_material.set_uniform("u_dish_radius", dish_r);
+        self.dish_material.set_uniform("u_light_range", world.config.light_range as f32);
+        self.dish_material.set_uniform("u_sun_angle", display_sun);
+        self.dish_material.set_uniform("u_light_amount", display_light);
+        draw_texture_ex(
+            &self.white_tex,
+            -dish_quad_r,
+            -dish_quad_r,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(dish_quad_r * 2.0, dish_quad_r * 2.0)),
+                ..Default::default()
+            },
+        );
+        gl_use_default_material();
+
+        // 1a. Sandboxed Lua [CODE] mod world-space draw layer (between dish agar and shadows/cells)
+        if !mod_draw_cmds.is_empty() {
+            for cmd in mod_draw_cmds {
+                match *cmd {
+                    LuaDrawCommand::DishHalf {
+                        surface_y,
+                        top_r,
+                        top_g,
+                        top_b,
+                        top_a,
+                        bot_r,
+                        bot_g,
+                        bot_b,
+                        bot_a,
+                        surface_light,
+                        water_light_falloff,
+                        surface_wave,
+                    } => {
+                        gl_use_material(&self.dish_half_material);
+                        self.dish_half_material.set_uniform("u_pixel_world", px_world);
+                        self.dish_half_material.set_uniform("u_dish_radius", dish_r);
+                        self.dish_half_material.set_uniform("u_surface_y", surface_y);
+                        self.dish_half_material.set_uniform("u_surface_light", surface_light);
+                        self.dish_half_material.set_uniform("u_water_light_falloff", water_light_falloff);
+                        self.dish_half_material.set_uniform("u_surface_wave", surface_wave);
+                        self.dish_half_material.set_uniform("u_anim_time", get_time() as f32);
+                        self.dish_half_material
+                            .set_uniform("u_top_color", vec4(top_r, top_g, top_b, top_a));
+                        self.dish_half_material
+                            .set_uniform("u_bot_color", vec4(bot_r, bot_g, bot_b, bot_a));
+                        draw_texture_ex(
+                            &self.white_tex,
+                            -dish_quad_r,
+                            -dish_quad_r,
+                            WHITE,
+                            DrawTextureParams {
+                                dest_size: Some(vec2(dish_quad_r * 2.0, dish_quad_r * 2.0)),
+                                ..Default::default()
+                            },
+                        );
+                        gl_use_default_material();
+                    }
+                    LuaDrawCommand::Rect { x, y, w, h, r, g, b, a } => {
+                        draw_rectangle(x, y, w, h, Color::new(r, g, b, a));
+                    }
+                    LuaDrawCommand::Line { x1, y1, x2, y2, thickness, r, g, b, a } => {
+                        draw_line(x1, y1, x2, y2, thickness, Color::new(r, g, b, a));
+                    }
+                }
+            }
+        }
+
+        // 1b. Optional Mod Lighting: Pass 0 (shadow ribbons -> shadow_rt) + Pass 1 (shadows + shafts over agar)
+        let use_shadow_pass = lighting
+            .map_or(false, |l| l.shadow_darkness > 0.001 || l.light_shafts > 0.001)
+            && active_cam.is_some()
+            && self.lighting_shadow_mat.is_some()
+            && self.lighting_alpha_mat.is_some();
+
+        if use_shadow_pass {
+            let lcfg = lighting.unwrap();
+            let cam = active_cam.unwrap();
+            let sw = screen_width().max(1.0);
+            let sh = screen_height().max(1.0);
+            let scale = lcfg.quality.rt_scale();
+            let rt_w = ((sw * scale).round() as u32).clamp(64, 4096);
+            let rt_h = ((sh * scale).round() as u32).clamp(64, 4096);
+            if self.shadow_rt.is_none() || self.shadow_rt_size != (rt_w, rt_h) {
+                let rt = render_target(rt_w, rt_h);
+                rt.texture.set_filter(FilterMode::Linear);
+                self.shadow_rt = Some(rt);
+                self.shadow_rt_size = (rt_w, rt_h);
+            }
+            let rt = self.shadow_rt.as_ref().unwrap().clone();
+            let (sun_sin, sun_cos) = display_sun.sin_cos();
+            let sun_dir = vec2(sun_cos, sun_sin);
+            let ray_dir = -sun_dir;
+            let ray_angle = ray_dir.y.atan2(ray_dir.x);
+            let ribbon_pad = if lcfg.shadow_softness <= 0.0001 {
+                1.0
+            } else {
+                1.0 + lcfg.shadow_softness * 2.6
+            };
+            let ray_len = dish_r * 2.05;
+            let quality_lvl = lcfg.quality.shader_level();
+            let shadow_stride = if world.cells.len() > 25_000 {
+                4
+            } else if world.cells.len() > 12_000 {
+                2
+            } else {
+                1
+            };
+            let cell_weight = 0.065_f32 * (shadow_stride as f32);
+
+            let shadow_cam = Camera2D {
+                target: cam.target,
+                zoom: cam.zoom,
+                offset: cam.offset,
+                render_target: Some(rt.clone()),
+                ..Default::default()
+            };
+            set_camera(&shadow_cam);
+            clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            if let Some(ref shadow_mat) = self.lighting_shadow_mat {
+                gl_use_material(shadow_mat);
+                shadow_mat.set_uniform("u_pass", 0.0_f32);
+                shadow_mat.set_uniform("u_shadow_darkness", lcfg.shadow_darkness);
+                shadow_mat.set_uniform("u_shadow_softness", lcfg.shadow_softness);
+                shadow_mat.set_uniform("u_light_shafts", lcfg.light_shafts);
+                shadow_mat.set_uniform("u_bloom", lcfg.bloom);
+                shadow_mat.set_uniform("u_bloom_radius", lcfg.bloom_radius.clamp(1.0, 3.5));
+                shadow_mat.set_uniform("u_signal_glow", 0.0_f32);
+                shadow_mat.set_uniform("u_quality", quality_lvl);
+                shadow_mat.set_uniform("u_sun_dir", sun_dir);
+                shadow_mat.set_uniform("u_texel_size", vec2(1.0 / rt_w as f32, 1.0 / rt_h as f32));
+                shadow_mat.set_uniform("u_time", u_time);
+                shadow_mat.set_uniform("u_dish_center_uv", Vec2::splat(0.5));
+                shadow_mat.set_uniform("u_dish_radius_uv", Vec2::splat(0.5));
+                shadow_mat.set_uniform("u_ribbon_pad", ribbon_pad);
+                shadow_mat.set_uniform("u_cell_weight", cell_weight);
+
+                let rt_px_per_world = px_per_world * (rt_w as f32 / sw);
+                for cell in world.cells.iter().step_by(shadow_stride) {
+                    if cell.dead {
+                        continue;
+                    }
+                    let cx = cell.x as f32;
+                    let cy = cell.y as f32;
+                    let r = (cell.radius as f32).max(px_world * 0.5);
+                    let half_w = r * ribbon_pad;
+                    let total_len = ray_len + r;
+                    let sx = cx - ray_dir.x * r;
+                    let sy = cy - ray_dir.y * r;
+                    let ex = cx + ray_dir.x * ray_len;
+                    let ey = cy + ray_dir.y * ray_len;
+                    if sx.max(ex) + half_w < view_min.x
+                        || sx.min(ex) - half_w > view_max.x
+                        || sy.max(ey) + half_w < view_min.y
+                        || sy.min(ey) - half_w > view_max.y
+                    {
+                        continue;
+                    }
+                    let dim_mul = match highlighted_species {
+                        Some(targets) if !targets.contains(&(Arc::as_ptr(&cell.genome) as usize)) => 0.20,
+                        _ => 1.0,
+                    };
+                    let aa_norm = (1.0 / (r * rt_px_per_world).max(0.5)).clamp(0.004, 0.35);
+                    let cap_uv_enc = (r / total_len * 8.0).clamp(0.004, 1.0);
+                    let mid_x = cx + ray_dir.x * (0.5 * (ray_len - r));
+                    let mid_y = cy + ray_dir.y * (0.5 * (ray_len - r));
+                    draw_texture_ex(
+                        &self.white_tex,
+                        mid_x - total_len * 0.5,
+                        mid_y - half_w,
+                        Color::new(dim_mul, cap_uv_enc, 1.0, aa_norm),
+                        DrawTextureParams {
+                            dest_size: Some(vec2(total_len, half_w * 2.0)),
+                            rotation: ray_angle,
+                            ..Default::default()
+                        },
+                    );
+                }
+                gl_use_default_material();
+            }
+
+            let dish_center_uv = vec2(
+                (-cam.target.x * cam.zoom.x + cam.offset.x) * 0.5 + 0.5,
+                (-cam.target.y * cam.zoom.y + cam.offset.y) * 0.5 + 0.5,
+            );
+            let dish_radius_uv = vec2(
+                dish_r * cam.zoom.x.abs() * 0.5,
+                dish_r * cam.zoom.y.abs() * 0.5,
+            );
+            set_default_camera();
+            if let Some(ref comp_mat) = self.lighting_alpha_mat {
+                gl_use_material(comp_mat);
+                comp_mat.set_uniform("u_pass", 1.0_f32);
+                comp_mat.set_uniform("u_shadow_darkness", lcfg.shadow_darkness);
+                comp_mat.set_uniform("u_shadow_softness", lcfg.shadow_softness);
+                comp_mat.set_uniform("u_light_shafts", lcfg.light_shafts);
+                comp_mat.set_uniform("u_bloom", lcfg.bloom);
+                comp_mat.set_uniform("u_bloom_radius", lcfg.bloom_radius.clamp(1.0, 3.5));
+                comp_mat.set_uniform("u_signal_glow", 0.0_f32);
+                comp_mat.set_uniform("u_quality", quality_lvl);
+                comp_mat.set_uniform("u_sun_dir", sun_dir);
+                comp_mat.set_uniform("u_texel_size", vec2(1.0 / rt_w as f32, 1.0 / rt_h as f32));
+                comp_mat.set_uniform("u_time", u_time);
+                comp_mat.set_uniform("u_dish_center_uv", dish_center_uv);
+                comp_mat.set_uniform("u_dish_radius_uv", dish_radius_uv);
+                comp_mat.set_uniform("u_ribbon_pad", ribbon_pad);
+                comp_mat.set_uniform("u_cell_weight", cell_weight);
+                draw_texture_ex(
+                    &rt.texture,
+                    0.0,
+                    0.0,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(sw, sh)),
+                        flip_y: false,
+                        ..Default::default()
+                    },
+                );
+                gl_use_default_material();
+            }
+            set_camera(cam);
+        }
+
+
+        // 2. Nutrient food particles (frustum culled + food_detail + max_rendered_food cap + zoom LOD)
+        let vs = self.visual_settings;
+        let food_cap = vs.max_rendered_food;
+        if food_cap > 0 && !world.foods.is_empty() {
+            let food_pad = (FOOD_RADIUS as f32) * 3.0;
+            let food_base_r = FOOD_RADIUS as f32;
+            let min_draw_r = px_world * 0.75;
+            let food_lod_stride = if max_cell_px < 1.5 && world.foods.len() > 20_000 {
+                8
+            } else if max_cell_px < 2.0 && world.foods.len() > 25_000 {
+                4
+            } else if max_cell_px < 3.5 && world.foods.len() > 15_000 {
+                2
+            } else {
+                1
+            };
+            let cap_stride = if world.foods.len() > food_cap {
+                (world.foods.len() + food_cap - 1) / food_cap
+            } else {
+                1
+            };
+            let food_stride = food_lod_stride.max(cap_stride);
+            let mut drawn_food = 0usize;
+
+            match vs.food_detail {
+                FoodDetail::Minimal => {
+                    for food in world.foods.iter().step_by(food_stride) {
+                        let fx = food.x;
+                        let fy = food.y;
+                        if fx + food_pad < view_min.x
+                            || fx - food_pad > view_max.x
+                            || fy + food_pad < view_min.y
+                            || fy - food_pad > view_max.y
+                        {
+                            continue;
+                        }
+                        let r = (0.0055_f32
+                            * (food.mass / FOOD_DROP_MASS as f32).max(0.02).sqrt().clamp(0.35, 1.8))
+                            .max(min_draw_r * 0.9);
+                        let coat = (food.coating + food.toxicity).clamp(0.0, 1.0);
+                        let col = if coat > 0.01 {
+                            Color::new(0.80 + 0.20 * coat, 0.40 * (1.0 - coat), 0.20 * (1.0 - coat), 0.55)
+                        } else {
+                            Color::new(0.60, 0.40, 0.20, 0.55)
+                        };
+                        draw_rectangle(fx - r, fy - r, r * 2.0, r * 2.0, col);
+                        drawn_food += 1;
+                        if drawn_food >= food_cap {
+                            break;
+                        }
+                    }
+                }
+                FoodDetail::Smooth => {
+                    let food_aa = (px_world / food_base_r).clamp(0.04, 0.38);
+                    gl_use_material(&self.food_material);
+                    self.food_material.set_uniform("u_food_aa", food_aa);
+                    for food in world.foods.iter().step_by(food_stride) {
+                        let fx = food.x;
+                        let fy = food.y;
+                        if fx + food_pad < view_min.x
+                            || fx - food_pad > view_max.x
+                            || fy + food_pad < view_min.y
+                            || fy - food_pad > view_max.y
+                        {
+                            continue;
+                        }
+                        let r = (0.007_f32
+                            * (food.mass / FOOD_DROP_MASS as f32).max(0.02).sqrt().clamp(0.25, 2.2))
+                            .max(min_draw_r);
+                        let coat = (food.coating + food.toxicity).clamp(0.0, 1.0);
+                        let col = if coat > 0.01 {
+                            Color::new(0.80 + 0.20 * coat, 0.40 * (1.0 - coat), 0.20 * (1.0 - coat), 0.40)
+                        } else {
+                            Color::new(0.60, 0.40, 0.20, 0.40)
+                        };
+                        draw_texture_ex(
+                            &self.white_tex,
+                            fx - r,
+                            fy - r,
+                            col,
+                            DrawTextureParams {
+                                dest_size: Some(vec2(r * 2.0, r * 2.0)),
+                                ..Default::default()
+                            },
+                        );
+                        drawn_food += 1;
+                        if drawn_food >= food_cap {
+                            break;
+                        }
+                    }
+                    gl_use_default_material();
+                }
+            }
+        }
+
+        // 3. Frustum-cull and bucket visible cells across all 18 types with ultra-zoom-out striding
+        self.visible_all.clear();
+        self.visible_phago_like.clear();
+        self.visible_flagello.clear();
+        self.visible_photo.clear();
+        self.visible_keratino.clear();
+        self.visible_lipo.clear();
+        self.visible_buoy.clear();
+        self.visible_viro.clear();
+        self.visible_neural.clear();
+        self.visible_myo.clear();
+        self.visible_stem.clear();
+        self.visible_secro.clear();
+        self.visible_gamete.clear();
+        self.visible_devor.clear();
+        self.visible_glue.clear();
+        self.visible_nitro.clear();
+        self.visible_stereo.clear();
+        self.visible_sense.clear();
+        self.visible_cilio.clear();
+
+        let cell_stride = if max_cell_px < 1.5 && world.cells.len() > 20_000 {
+            8
+        } else if max_cell_px < 2.0 && world.cells.len() > 25_000 {
+            4
+        } else if max_cell_px < 3.5 && world.cells.len() > 12_000 {
+            2
+        } else if max_cell_px < 5.0 && world.cells.len() > 35_000 {
+            2
+        } else {
+            1
+        };
+
+        let is_simple = vs.cell_detail == CellDetail::Simple;
+        let cell_pad = if is_simple && !vs.show_tails_and_bridges {
+            MAX_R as f32
+        } else {
+            FLAGELLUM_LENGTH as f32 + MAX_R as f32
+        };
+        for (i, cell) in world.cells.iter().enumerate().step_by(cell_stride) {
+            let cx = cell.x as f32;
+            let cy = cell.y as f32;
+            if cx + cell_pad < view_min.x
+                || cx - cell_pad > view_max.x
+                || cy + cell_pad < view_min.y
+                || cy - cell_pad > view_max.y
+            {
+                continue;
+            }
+            self.visible_all.push(i);
+            if is_simple {
+                if vs.show_tails_and_bridges && cell.cell_type == CellType::Flagellocyte {
+                    self.visible_flagello.push(i);
+                }
+                continue;
+            }
+            match cell.cell_type {
+                CellType::Phagocyte => self.visible_phago_like.push(i),
+                CellType::Flagellocyte => self.visible_flagello.push(i),
+                CellType::Photocyte => self.visible_photo.push(i),
+                CellType::Keratinocyte => self.visible_keratino.push(i),
+                CellType::Lipocyte => self.visible_lipo.push(i),
+                CellType::Buoyocyte => self.visible_buoy.push(i),
+                CellType::Devorocyte => {
+                    self.visible_phago_like.push(i);
+                    self.visible_devor.push(i);
+                }
+                CellType::Glueocyte => {
+                    self.visible_phago_like.push(i);
+                    self.visible_glue.push(i);
+                }
+                CellType::Virocyte => self.visible_viro.push(i),
+                CellType::Nitrocyte => {
+                    self.visible_phago_like.push(i);
+                    self.visible_nitro.push(i);
+                }
+                CellType::Stereocyte => {
+                    self.visible_neural.push(i);
+                    self.visible_stereo.push(i);
+                }
+                CellType::Senseocyte => {
+                    self.visible_neural.push(i);
+                    self.visible_sense.push(i);
+                }
+                CellType::Myocyte => self.visible_myo.push(i),
+                CellType::Neurocyte => self.visible_neural.push(i),
+                CellType::Secrocyte => self.visible_secro.push(i),
+                CellType::Stemocyte => self.visible_stem.push(i),
+                CellType::Gamete => self.visible_gamete.push(i),
+                CellType::Ciliocyte => {
+                    self.visible_phago_like.push(i);
+                    self.visible_cilio.push(i);
+                }
+            }
+        }
+
+        let visible_count = self.visible_all.len();
+        let is_ultra = vs.detect_preset() == GraphicsPreset::Ultra;
+        let (tails_px_min, tails_vis_cap) = if vs.show_tails_and_bridges {
+            match vs.cell_detail {
+                CellDetail::Simple => (10.0, 1_000usize),
+                CellDetail::Standard => (10.0, 1_500usize),
+                CellDetail::High if is_ultra => (5.5, 6_000usize),
+                CellDetail::High => (8.0, 3_000usize),
+            }
+        } else {
+            (f32::INFINITY, 0usize)
+        };
+        let (ov_px_min, ov_vis_cap, live_cap) = match vs.cell_detail {
+            CellDetail::Simple => (f32::INFINITY, 0usize, 0usize),
+            CellDetail::Standard => (9.0, 1_500usize, 0usize),
+            CellDetail::High if is_ultra => (3.5, 8_000usize, 600usize),
+            CellDetail::High => (5.5, 4_000usize, 300usize),
+        };
+        let show_tails_and_bridges =
+            vs.show_tails_and_bridges && max_cell_px >= tails_px_min && visible_count <= tails_vis_cap && cell_stride == 1;
+        let show_overlays =
+            !is_simple && max_cell_px >= ov_px_min && visible_count <= ov_vis_cap && cell_stride == 1;
+
+        match highlighted_species {
+            None => {
+                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::All, 1.0);
+            }
+            Some(targets) => {
+                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::DimmedExcept(targets), 0.20);
+                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::OnlyMatching(targets), 1.0);
+            }
+        }
+
+        // 8. Optional Mod Lighting: Pass 2 (base bloom) & Pass 3 (S1-S4 signal bioluminescence)
+        if let (Some(lcfg), Some(ref glow_mat)) = (lighting, &self.lighting_glow_mat) {
+            let do_base_bloom = lcfg.bloom > 0.001;
+            let do_signal_glow = lcfg.signal_glow_enabled && lcfg.signal_glow_intensity > 0.001;
+            if (do_base_bloom || do_signal_glow) && max_cell_px >= 2.5 && visible_count <= 4_500 {
+                let (sun_sin, sun_cos) = display_sun.sin_cos();
+                let bloom_rad = lcfg.bloom_radius.clamp(1.0, 3.5);
+                let sig_gain = lcfg.signal_glow_intensity.clamp(0.0, 2.0) * 0.62;
+                gl_use_material(glow_mat);
+                glow_mat.set_uniform("u_shadow_darkness", lcfg.shadow_darkness);
+                glow_mat.set_uniform("u_shadow_softness", lcfg.shadow_softness);
+                glow_mat.set_uniform("u_light_shafts", lcfg.light_shafts);
+                glow_mat.set_uniform("u_bloom", lcfg.bloom);
+                glow_mat.set_uniform("u_bloom_radius", bloom_rad);
+                glow_mat.set_uniform("u_signal_glow", sig_gain);
+                glow_mat.set_uniform("u_quality", lcfg.quality.shader_level());
+                glow_mat.set_uniform("u_sun_dir", vec2(sun_cos, sun_sin));
+                glow_mat.set_uniform("u_texel_size", Vec2::splat(1.0 / 512.0));
+                glow_mat.set_uniform("u_time", u_time);
+                glow_mat.set_uniform("u_dish_center_uv", Vec2::splat(0.5));
+                glow_mat.set_uniform("u_dish_radius_uv", Vec2::splat(0.5));
+                glow_mat.set_uniform("u_ribbon_pad", 1.0_f32);
+                glow_mat.set_uniform("u_cell_weight", 0.065_f32);
+
+                if do_base_bloom {
+                    glow_mat.set_uniform("u_pass", 2.0_f32);
+                    for &idx in &self.visible_all {
+                        let cell = &world.cells[idx];
+                        if cell.dead {
+                            continue;
+                        }
+                        let dim_mul = match highlighted_species {
+                            Some(targets) if !targets.contains(&(Arc::as_ptr(&cell.genome) as usize)) => 0.18,
+                            _ => 1.0,
+                        };
+                        let (gr, gg, gb, strength, rad_mul) = match cell.cell_type {
+                            CellType::Photocyte => (
+                                (cell.color[0] * 0.35 + 0.15).clamp(0.0, 1.0),
+                                (cell.color[1] * 0.65 + 0.35).clamp(0.0, 1.0),
+                                (cell.color[2] * 0.25 + 0.10).clamp(0.0, 1.0),
+                                0.42_f32,
+                                3.1_f32,
+                            ),
+                            CellType::Nitrocyte => (
+                                (cell.color[0] * 0.20 + 0.12).clamp(0.0, 1.0),
+                                (cell.color[1] * 0.55 + 0.35).clamp(0.0, 1.0),
+                                (cell.color[2] * 0.70 + 0.30).clamp(0.0, 1.0),
+                                0.46_f32,
+                                3.2_f32,
+                            ),
+                            CellType::Neurocyte | CellType::Senseocyte | CellType::Stereocyte => {
+                                let sig_e = ((cell.signals[0].abs()
+                                    + cell.signals[1].abs()
+                                    + cell.signals[2].abs()
+                                    + cell.signals[3].abs()) as f32)
+                                    .clamp(0.0, 2.0)
+                                    * 0.5;
+                                (
+                                    (cell.color[0] * 0.6 + 0.35).clamp(0.0, 1.0),
+                                    (cell.color[1] * 0.6 + 0.28).clamp(0.0, 1.0),
+                                    (cell.color[2] * 0.6 + 0.22).clamp(0.0, 1.0),
+                                    0.14 + 0.44 * sig_e,
+                                    2.8_f32,
+                                )
+                            }
+                            _ => {
+                                let lum = 0.299 * cell.color[0]
+                                    + 0.587 * cell.color[1]
+                                    + 0.114 * cell.color[2];
+                                if lum < 0.52 {
+                                    continue;
+                                }
+                                (
+                                    cell.color[0],
+                                    cell.color[1],
+                                    cell.color[2],
+                                    ((lum - 0.52) / 0.48) * 0.18,
+                                    2.4_f32,
+                                )
+                            }
+                        };
+                        let ga = (strength * dim_mul).clamp(0.0, 1.0);
+                        if ga <= 0.005 {
+                            continue;
+                        }
+                        let r_glow = (cell.radius as f32) * rad_mul * (bloom_rad / 1.8);
+                        draw_texture_ex(
+                            &self.white_tex,
+                            cell.x as f32 - r_glow,
+                            cell.y as f32 - r_glow,
+                            Color::new(gr, gg, gb, ga),
+                            DrawTextureParams {
+                                dest_size: Some(vec2(r_glow * 2.0, r_glow * 2.0)),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+
+                if do_signal_glow {
+                    glow_mat.set_uniform("u_pass", 3.0_f32);
+                    for &idx in &self.visible_all {
+                        let cell = &world.cells[idx];
+                        if cell.dead {
+                            continue;
+                        }
+                        let mode = &cell.genome.modes[cell.mode_idx.min(MAX_MODES - 1)];
+                        let used = active_signal_channels(mode);
+                        if !used[0] && !used[1] && !used[2] && !used[3] {
+                            continue;
+                        }
+                        let mut sum_r = 0.0_f32;
+                        let mut sum_g = 0.0_f32;
+                        let mut sum_b = 0.0_f32;
+                        let mut sum_w = 0.0_f32;
+                        let mut max_w = 0.0_f32;
+                        for ch in 0..4 {
+                            if !used[ch] {
+                                continue;
+                            }
+                            let w = cell.signals[ch].abs().clamp(0.0, 1.0) as f32;
+                            if w <= 0.001 {
+                                continue;
+                            }
+                            let sc = lcfg.signal_colors[ch];
+                            sum_r += sc[0] * w;
+                            sum_g += sc[1] * w;
+                            sum_b += sc[2] * w;
+                            sum_w += w;
+                            if w > max_w {
+                                max_w = w;
+                            }
+                        }
+                        if sum_w <= 0.001 {
+                            continue;
+                        }
+                        let inv_w = 1.0 / sum_w;
+                        let gr = (sum_r * inv_w).clamp(0.0, 1.0);
+                        let gg = (sum_g * inv_w).clamp(0.0, 1.0);
+                        let gb = (sum_b * inv_w).clamp(0.0, 1.0);
+                        let amp = (max_w + 0.30 * (sum_w - max_w)).clamp(0.0, 1.0);
+                        let dim_mul = match highlighted_species {
+                            Some(targets) if !targets.contains(&(Arc::as_ptr(&cell.genome) as usize)) => 0.18,
+                            _ => 1.0,
+                        };
+                        let ga = (amp * dim_mul).clamp(0.0, 1.0);
+                        if ga <= 0.004 {
+                            continue;
+                        }
+                        let r_glow = (cell.radius as f32) * 2.2 * bloom_rad;
+                        draw_texture_ex(
+                            &self.white_tex,
+                            cell.x as f32 - r_glow,
+                            cell.y as f32 - r_glow,
+                            Color::new(gr, gg, gb, ga),
+                            DrawTextureParams {
+                                dest_size: Some(vec2(r_glow * 2.0, r_glow * 2.0)),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                gl_use_default_material();
+            }
+        }
+
+        visible_count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_cell_layers(
+        &self,
+        world: &World,
+        show_tails_and_bridges: bool,
+        show_overlays: bool,
+        max_cell_px: f32,
+        px_world: f32,
+        u_time: f32,
+        simple_cells: bool,
+        live_cap: usize,
+        pass: HighlightPass,
+        dim_alpha: f32,
+    ) {
+        // 4. Flagellocyte swimming whips
+        if show_tails_and_bridges && self.visible_flagello.iter().any(|&idx| pass.matches_cell(&world.cells[idx])) {
+            gl_use_material(&self.tail_material);
+            self.tail_material.set_uniform("u_tail_aa", (1.25 / max_cell_px).clamp(0.03, 0.25));
+            self.tail_material.set_uniform("u_dim_alpha", dim_alpha);
+            for &idx in &self.visible_flagello {
+                let cell = &world.cells[idx];
+                if pass.matches_cell(cell) {
+                    self.draw_flagellum_shader(cell);
+                }
+            }
+            gl_use_default_material();
+        }
+
+        let live_aux_cap = if max_cell_px >= 10.0 { live_cap } else { 0 };
+
+        // 6. Outer spikes / sticky hairs / viral prongs / Mandelbrot rosettes / sensors / cilia
+        if show_overlays {
+            draw_overlay_batch(&self.devor_material, &self.white_tex, &world.cells, &self.visible_devor, DEVOR_EXTRA, px_world, None, 0, pass, dim_alpha);
+            draw_overlay_batch(&self.glue_material, &self.white_tex, &world.cells, &self.visible_glue, GLUE_EXTRA, px_world, None, 0, pass, dim_alpha);
+            draw_overlay_batch(&self.viro_material, &self.white_tex, &world.cells, &self.visible_viro, VIRO_EXTRA, px_world, None, 0, pass, dim_alpha);
+            draw_overlay_batch(&self.nitro_material, &self.white_tex, &world.cells, &self.visible_nitro, NITRO_EXTRA, px_world, None, 0, pass, dim_alpha);
+            draw_overlay_batch(&self.stereo_material, &self.white_tex, &world.cells, &self.visible_stereo, STEREO_EXTRA, px_world, None, 0, pass, dim_alpha);
+            draw_overlay_batch(&self.sense_material, &self.white_tex, &world.cells, &self.visible_sense, SENSE_EXTRA, px_world, None, 0, pass, dim_alpha);
+            draw_overlay_batch(&self.cilio_material, &self.white_tex, &world.cells, &self.visible_cilio, CILIO_EXTRA, px_world, Some(u_time), live_aux_cap, pass, dim_alpha);
+        }
+
+        // 7. Cell bodies (single flat disk batch on Simple; 12 organelle shader batches on Standard/High/Ultra)
+        if simple_cells {
+            draw_simple_cell_batch(&self.simple_cell_material, &self.white_tex, &world.cells, &self.visible_all, px_world, pass, dim_alpha);
+        } else {
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_phago_like, px_world, 0.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_flagello, px_world, 1.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_photo, px_world, 2.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_keratino, px_world, 3.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_lipo, px_world, 4.0, u_time, true, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_buoy, px_world, 5.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_viro, px_world, 6.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_neural, px_world, 7.0, u_time, false, CellAuxMode::Nerve, live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_myo, px_world, 8.0, u_time, false, CellAuxMode::Muscle, live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_stem, px_world, 9.0, u_time, false, CellAuxMode::Stem, live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_secro, px_world, 10.0, u_time, false, CellAuxMode::Secro, live_aux_cap, pass, dim_alpha);
+            draw_cell_batch(&self.cell_material, &self.white_tex, &world.cells, &self.visible_gamete, px_world, 11.0, u_time, false, CellAuxMode::Fixed([0.0, 0.0]), live_aux_cap, pass, dim_alpha);
+        }
+
+        // 5. Elastic Adhesin bridges
+        if show_tails_and_bridges && !self.visible_all.is_empty() {
+            let mut bound = false;
+            let min_w = (MIN_R as f32) * 1.15;
+            for &i in &self.visible_all {
+                let a = &world.cells[i];
+                let ax = a.x as f32;
+                let ay = a.y as f32;
+                let ra = a.radius as f32;
+                for b_idx in 0..a.bond_count {
+                    let j = a.bonds[b_idx].partner;
+                    if i >= j || j >= world.cells.len() {
+                        continue;
+                    }
+                    let b = &world.cells[j];
+                    if !pass.matches_bridge(a, b) {
+                        continue;
+                    }
+                    let bx = b.x as f32;
+                    let by = b.y as f32;
+                    let rb = b.radius as f32;
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist < 1e-5 {
+                        continue;
+                    }
+                    if !bound {
+                        gl_use_material(&self.adhesin_material);
+                        self.adhesin_material.set_uniform("u_dim_alpha", dim_alpha);
+                        bound = true;
+                    }
+                    let ux = dx / dist;
+                    let uy = dy / dist;
+                    let seam_d = (dist + ra - rb) * 0.5;
+                    let gap = (dist - (ra + rb)).max(0.0);
+                    let span = (gap + ra.min(rb) * 0.78).max(0.010);
+                    let h_bridge = (ra.min(rb) * 1.10).max(min_w * 0.70);
+                    let (cx, cy) = (ax + ux * seam_d, ay + uy * seam_d);
+                    let tint = Color::new(
+                        0.5 * (a.color[0] + b.color[0]),
+                        0.5 * (a.color[1] + b.color[1]),
+                        0.5 * (a.color[2] + b.color[2]),
+                        1.0,
+                    );
+                    let angle = dy.atan2(dx);
+                    draw_texture_ex(
+                        &self.white_tex,
+                        cx - span * 0.5,
+                        cy - h_bridge * 0.5,
+                        tint,
+                        DrawTextureParams {
+                            dest_size: Some(vec2(span, h_bridge)),
+                            rotation: angle,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            if bound {
+                gl_use_default_material();
+            }
+        }
+
+    }
+
+    /// Draws expanding pulsing world-space rings around recently mutated cells (real_age_sec < 3.5s)
+    /// and caches resolved anchors for draw_mutation_popups.
+    pub fn draw_mutation_rings(
+        &mut self,
+        world: &World,
+        view_min: Vec2,
+        view_max: Vec2,
+        px_per_world: f32,
+    ) {
+        self.active_mut_anchors.clear();
+        if !self.visual_settings.show_mutation_fx || !world.track_mutations || world.mutation_events.is_empty() {
+            return;
+        }
+
+        self.active_mut_lookup.clear();
+        let mut min_id = u64::MAX;
+        let mut max_id = 0u64;
+        for (ev_idx, ev) in world.mutation_events.iter().enumerate() {
+            if ev.real_age_sec < MUTATION_VISUAL_SECS {
+                min_id = min_id.min(ev.cell_id);
+                max_id = max_id.max(ev.cell_id);
+                self.active_mut_lookup.insert(ev.cell_id, None);
+                self.active_mut_anchors.push((
+                    ev.x as f32,
+                    ev.y as f32,
+                    (MIN_R * 1.15) as f32,
+                    ev.real_age_sec,
+                    ev_idx,
+                ));
+            }
+        }
+        if self.active_mut_anchors.is_empty() {
+            return;
+        }
+
+        for c in &world.cells {
+            if !c.dead && c.id >= min_id && c.id <= max_id {
+                if let Some(slot) = self.active_mut_lookup.get_mut(&c.id) {
+                    *slot = Some((c.x as f32, c.y as f32, c.radius as f32));
+                }
+            }
+        }
+
+        let min_ring_r = 6.0 / px_per_world.max(1e-4);
+        let outer_w = (2.4 / px_per_world.max(1e-4)).max(0.0012);
+        let inner_w = (1.5 / px_per_world.max(1e-4)).max(0.0008);
+
+        for anchor in &mut self.active_mut_anchors {
+            let ev = &world.mutation_events[anchor.4];
+            if let Some((lx, ly, lr)) = self.active_mut_lookup.get(&ev.cell_id).copied().flatten() {
+                anchor.0 = lx;
+                anchor.1 = ly;
+                anchor.2 = lr;
+            }
+            let (wx, wy, cell_r, age) = (anchor.0, anchor.1, anchor.2, anchor.3);
+            let t = (age / MUTATION_VISUAL_SECS).clamp(0.0, 1.0);
+            let pulse = 1.0 + 0.14 * (age * 11.0).sin();
+            let ring_r = (cell_r * (1.25 + 2.35 * t) * pulse).max(min_ring_r);
+            let pad = ring_r + outer_w * 2.0;
+            if wx + pad < view_min.x
+                || wx - pad > view_max.x
+                || wy + pad < view_min.y
+                || wy - pad > view_max.y
+            {
+                continue;
+            }
+            let alpha = (1.0 - t).powf(1.25);
+            draw_circle_lines(wx, wy, ring_r, outer_w, Color::new(1.0, 0.82, 0.14, alpha));
+            draw_circle_lines(
+                wx,
+                wy,
+                (cell_r * 1.18).max(min_ring_r * 0.6),
+                inner_w,
+                Color::new(0.45, 1.0, 0.55, alpha * 0.72),
+            );
+        }
+    }
+
+    /// Draws fading floating pill text callouts in screen space above recently mutated cells.
+    pub fn draw_mutation_popups(
+        &self,
+        world: &World,
+        cam: &Camera2D,
+        clip_left: f32,
+        clip_top: f32,
+        sw: f32,
+        sh: f32,
+    ) {
+        if !self.visual_settings.show_mutation_fx || !world.track_mutations || !world.show_mutation_text || self.active_mut_anchors.is_empty() {
+            return;
+        }
+        for &(wx, wy, cell_r, age, ev_idx) in self.active_mut_anchors.iter().rev().take(24) {
+            let Some(ev) = world.mutation_events.get(ev_idx) else {
+                continue;
+            };
+            let ndc_x = (wx - cam.target.x) * cam.zoom.x + cam.offset.x;
+            let ndc_y = (wy + cell_r * 1.35 - cam.target.y) * cam.zoom.y + cam.offset.y;
+            let sx = (ndc_x + 1.0) * 0.5 * sw;
+            let sy = (1.0 - ndc_y) * 0.5 * sh;
+            if sx < clip_left || sx > sw || sy < clip_top || sy > sh {
+                continue;
+            }
+
+            let t = (age / MUTATION_VISUAL_SECS).clamp(0.0, 1.0);
+            let alpha = (1.0 - t).powf(1.15);
+            if alpha <= 0.01 {
+                continue;
+            }
+
+            let text = ev.summary.as_str();
+            let tw = measure_text(text, None, 13, 1.0).width;
+            let pill_w = tw + 12.0;
+            let pill_h = 18.0;
+            let px = (sx - pill_w * 0.5).clamp(clip_left + 2.0, (sw - pill_w - 2.0).max(clip_left + 2.0));
+            let py = (sy - 14.0 - t * 26.0 - pill_h * 0.5).clamp(clip_top + 2.0, (sh - pill_h - 2.0).max(clip_top + 2.0));
+
+            draw_rectangle(px, py, pill_w, pill_h, Color::new(0.06, 0.08, 0.06, 0.84 * alpha));
+            draw_rectangle_lines(px, py, pill_w, pill_h, 1.0, Color::new(1.0, 0.80, 0.16, 0.80 * alpha));
+            draw_text(text, px + 6.0, py + 13.0, 13.0, Color::new(1.0, 0.96, 0.82, alpha));
+        }
+    }
+
+    #[inline]
+    fn draw_flagellum_shader(&self, cell: &Cell) {
+        let r = cell.radius as f32;
+        let angle = cell.angle as f32;
+        let back_x = -angle.cos();
+        let back_y = -angle.sin();
+
+        let quad_w = 4.0 * r;
+        let quad_h = 2.4 * r;
+        let center_x = cell.x as f32 + back_x * (0.5 * quad_w);
+        let center_y = cell.y as f32 + back_y * (0.5 * quad_w);
+
+        let phase_rad = (cell.tail_phase as f64) * TAIL_PHASE_TO_RAD;
+        let phase_norm = (phase_rad.rem_euclid(TAU as f64) / TAU as f64) as f32;
+        let color = Color::new(cell.color[0], cell.color[1], cell.color[2], phase_norm);
+
+        draw_texture_ex(
+            &self.white_tex,
+            center_x - quad_w * 0.5,
+            center_y - quad_h * 0.5,
+            color,
+            DrawTextureParams {
+                dest_size: Some(vec2(quad_w, quad_h)),
+                rotation: angle + PI,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn draw_overlay_batch(
+    material: &Material,
+    white_tex: &Texture2D,
+    cells: &[Cell],
+    indices: &[usize],
+    extra: f32,
+    px_world: f32,
+    u_time: Option<f32>,
+    live_cap: usize,
+    pass: HighlightPass,
+    dim_alpha: f32,
+) {
+    let matching_count = indices.iter().filter(|&&idx| pass.matches_cell(&cells[idx])).count();
+    if matching_count == 0 {
+        return;
+    }
+    let use_live = live_cap > 0 && u_time.is_some() && matching_count <= live_cap;
+    if !use_live {
+        gl_use_material(material);
+        material.set_uniform("u_pixel_world", px_world);
+        material.set_uniform("u_dim_alpha", dim_alpha);
+        if let Some(t) = u_time {
+            material.set_uniform("u_time", t);
+            material.set_uniform("u_cilia_phase", vec2(t * 6.0, -t * 6.0));
+        }
+    }
+    for &idx in indices {
+        let cell = &cells[idx];
+        if !pass.matches_cell(cell) {
+            continue;
+        }
+        if use_live {
+            let pl = (cell.tail_phase as f64 * TAIL_PHASE_TO_RAD).rem_euclid(std::f64::consts::TAU) as f32;
+            let pr = (cell.cilia_phase_r as f64 * TAIL_PHASE_TO_RAD).rem_euclid(std::f64::consts::TAU) as f32;
+            let (t1, t2) = if cell.mirror { (pr, pl) } else { (pl, pr) };
+            gl_use_default_material();
+            gl_use_material(material);
+            material.set_uniform("u_pixel_world", px_world);
+            material.set_uniform("u_dim_alpha", dim_alpha);
+            if let Some(t) = u_time {
+                material.set_uniform("u_time", t);
+            }
+            material.set_uniform("u_cilia_phase", vec2(t1, t2));
+        }
+        let r = cell.radius as f32;
+        let quad_r = r + extra;
+        let rad_norm = ((cell.radius - MIN_R) / (MAX_R - MIN_R)).clamp(0.0, 1.0) as f32;
+        let color = Color::new(cell.color[0], cell.color[1], cell.color[2], rad_norm);
+        let size = quad_r * 2.0;
+        draw_texture_ex(
+            white_tex,
+            cell.x as f32 - quad_r,
+            cell.y as f32 - quad_r,
+            color,
+            DrawTextureParams {
+                dest_size: Some(vec2(size, size)),
+                rotation: cell.angle as f32,
+                ..Default::default()
+            },
+        );
+    }
+    gl_use_default_material();
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn draw_cell_batch(
+    material: &Material,
+    white_tex: &Texture2D,
+    cells: &[Cell],
+    indices: &[usize],
+    px_world: f32,
+    cell_kind: f32,
+    u_time: f32,
+    pack_lipid: bool,
+    aux_mode: CellAuxMode,
+    live_cap: usize,
+    pass: HighlightPass,
+    dim_alpha: f32,
+) {
+    let matching_count = indices.iter().filter(|&&idx| pass.matches_cell(&cells[idx])).count();
+    if matching_count == 0 {
+        return;
+    }
+    let use_live = !matches!(aux_mode, CellAuxMode::Fixed(_)) && live_cap > 0 && matching_count <= live_cap;
+    if !use_live {
+        let default_aux = match aux_mode {
+            CellAuxMode::Fixed(v) => vec2(v[0], v[1]),
+            CellAuxMode::Stem => vec2(0.85, 0.85),
+            CellAuxMode::Secro => vec2(-1.0, 0.0),
+            _ => vec2(0.0, 0.0),
+        };
+        gl_use_material(material);
+        material.set_uniform("u_pixel_world", px_world);
+        material.set_uniform("u_cell_kind", cell_kind);
+        material.set_uniform("u_time", u_time);
+        material.set_uniform("u_dim_alpha", dim_alpha);
+        material.set_uniform("u_aux", default_aux);
+    }
+    for &idx in indices {
+        let cell = &cells[idx];
+        if !pass.matches_cell(cell) {
+            continue;
+        }
+        if use_live {
+            let aux = match aux_mode {
+                CellAuxMode::Nerve => vec2(cell.signals[0] as f32, cell.signals[1] as f32),
+                CellAuxMode::Muscle => vec2(-cell.myo_contract, cell.myo_bend),
+                CellAuxMode::Stem => {
+                    let mode = &cell.genome.modes[cell.mode_idx.min(MAX_MODES - 1)];
+                    let inp = cell.signal_inputs();
+                    let f1 = (mode.eval_stem_signal1(&inp) + 0.5).max(0.0) as f32;
+                    let f2 = (mode.eval_stem_signal2(&inp) + 0.5).max(0.0) as f32;
+                    let r1 = (f1 / (1.0 + f2 * f2)) * PI;
+                    let r2 = (f2 / (f1 * f1 + 1.0)) * PI;
+                    vec2(r1, r2)
+                }
+                CellAuxMode::Secro => vec2(cell.tail_phase, 0.0),
+                CellAuxMode::Fixed(v) => vec2(v[0], v[1]),
+            };
+            gl_use_default_material();
+            gl_use_material(material);
+            material.set_uniform("u_pixel_world", px_world);
+            material.set_uniform("u_cell_kind", cell_kind);
+            material.set_uniform("u_time", u_time);
+            material.set_uniform("u_dim_alpha", dim_alpha);
+            material.set_uniform("u_aux", aux);
+        }
+        let r = (cell.radius as f32).max(px_world * 0.65);
+        let a = if pack_lipid {
+            if cell.mass > MAX_MASS {
+                let lip_fill = ((cell.mass - MAX_MASS) / (MAX_MASS * 5.0)).clamp(0.0, 1.0) as f32;
+                0.5 + 0.5 * lip_fill
+            } else {
+                let rad_norm = ((cell.radius - MIN_R) / (MAX_R - MIN_R)).clamp(0.0, 1.0) as f32;
+                0.5 * rad_norm
+            }
+        } else {
+            ((cell.radius - MIN_R) / (MAX_R - MIN_R)).clamp(0.0, 1.0) as f32
+        };
+        // Exact CellWorld.l() Cyanide red (+X * 0.1) & Lipase green (+Y) tint
+        let cr = (cell.color[0] + cell.d_dna_damage * 0.1).clamp(0.0, 1.0);
+        let cg = (cell.color[1] + cell.injury).clamp(0.0, 1.0);
+        let cb = cell.color[2].clamp(0.0, 1.0);
+        let color = Color::new(cr, cg, cb, a);
+        let size = r * 2.0;
+        draw_texture_ex(
+            white_tex,
+            cell.x as f32 - r,
+            cell.y as f32 - r,
+            color,
+            DrawTextureParams {
+                dest_size: Some(vec2(size, size)),
+                rotation: cell.angle as f32,
+                ..Default::default()
+            },
+        );
+    }
+    gl_use_default_material();
+}
+
+#[inline]
+fn draw_simple_cell_batch(
+    material: &Material,
+    white_tex: &Texture2D,
+    cells: &[Cell],
+    indices: &[usize],
+    px_world: f32,
+    pass: HighlightPass,
+    dim_alpha: f32,
+) {
+    if !indices.iter().any(|&idx| pass.matches_cell(&cells[idx])) {
+        return;
+    }
+    gl_use_material(material);
+    material.set_uniform("u_dim_alpha", dim_alpha);
+    for &idx in indices {
+        let cell = &cells[idx];
+        if !pass.matches_cell(cell) {
+            continue;
+        }
+        let r = (cell.radius as f32).max(px_world * 0.65);
+        let cr = (cell.color[0] + cell.d_dna_damage * 0.1).clamp(0.0, 1.0);
+        let cg = (cell.color[1] + cell.injury).clamp(0.0, 1.0);
+        let cb = cell.color[2].clamp(0.0, 1.0);
+        let size = r * 2.0;
+        draw_texture_ex(
+            white_tex,
+            cell.x as f32 - r,
+            cell.y as f32 - r,
+            Color::new(cr, cg, cb, 1.0),
+            DrawTextureParams {
+                dest_size: Some(vec2(size, size)),
+                ..Default::default()
+            },
+        );
+    }
+    gl_use_default_material();
+}
+
+#[inline]
+fn signal_param_uses_channel(p: &SignalParam, mask: &mut [bool; 4]) {
+    if p.source < 4 {
+        let active = match p.eq_type {
+            1 => p.a.abs() > 1e-6,
+            2 => (p.a - p.b).abs() > 1e-6,
+            _ => false,
+        };
+        if active {
+            mask[p.source] = true;
+        }
+    }
+}
+
+#[inline]
+fn active_signal_channels(mode: &Mode) -> [bool; 4] {
+    let mut mask = [false; 4];
+    match mode.cell_type {
+        CellType::Flagellocyte => {
+            signal_param_uses_channel(&mode.swim_signal, &mut mask);
+        }
+        CellType::Buoyocyte => {
+            signal_param_uses_channel(&mode.density_signal, &mut mask);
+        }
+        CellType::Myocyte => {
+            signal_param_uses_channel(&mode.contract_signal, &mut mask);
+            signal_param_uses_channel(&mode.bend_signal, &mut mask);
+            signal_param_uses_channel(&mode.lift_signal, &mut mask);
+        }
+        CellType::Ciliocyte => {
+            signal_param_uses_channel(&mode.bend_signal, &mut mask);
+            signal_param_uses_channel(&mode.lift_signal, &mut mask);
+        }
+        CellType::Stemocyte => {
+            signal_param_uses_channel(&mode.stem_signal1, &mut mask);
+            signal_param_uses_channel(&mode.stem_signal2, &mut mask);
+        }
+        CellType::Senseocyte | CellType::Stereocyte => {
+            if mode.sense_amount.abs() >= 1e-4 && mode.sense_channel < 4 {
+                mask[mode.sense_channel] = true;
+            }
+        }
+        CellType::Secrocyte => {
+            if (7..=10).contains(&mode.secretion_type) {
+                mask[(mode.secretion_type - 7) as usize] = true;
+            } else if (11..=14).contains(&mode.secretion_type) {
+                mask[(mode.secretion_type - 11) as usize] = true;
+            }
+        }
+        CellType::Neurocyte => {
+            for o in &mode.neuro_outputs {
+                if o.source < 4 {
+                    let reads = match o.eq_type {
+                        1 => o.a.abs() > 1e-6,
+                        2 => (o.a - o.b).abs() > 1e-6,
+                        _ => false,
+                    };
+                    if reads {
+                        mask[o.source] = true;
+                    }
+                }
+                if o.channel < 4 {
+                    let writes = match o.eq_type {
+                        0 => o.b.abs() > 1e-6,
+                        1 => o.a.abs() > 1e-6 || o.b.abs() > 1e-6,
+                        2 => o.a.abs() > 1e-6 || o.b.abs() > 1e-6,
+                        _ => false,
+                    };
+                    if writes {
+                        mask[o.channel] = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    mask
+}

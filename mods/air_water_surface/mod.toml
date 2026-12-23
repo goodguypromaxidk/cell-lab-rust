@@ -1,0 +1,85 @@
+id = "air_water_surface"
+name = "Air / Water Surface (PC Dev Blog)"
+version = "1.1.0"
+author = "Cell Lab Rust"
+type = "code"
+enabled = false
+entry = "mod.lua"
+description = "PC Dev Blog Entry 9: bright pale-lavender air above surface_y and deeper water below with Beer-Lambert sunlight depth falloff, horizon ripples, and zone-aware food spawning & buoyancy."
+
+[params.surface_y]
+label = "Water Level"
+value = 0.000
+default = 0.000
+min = -0.85
+max = 0.85
+
+[params.water_darkness]
+label = "Water Darkness"
+value = 0.450
+default = 0.450
+min = 0.0
+max = 1.0
+
+[params.surface_light]
+label = "Surface Light Intensity"
+value = 1.000
+default = 1.000
+min = 0.0
+max = 2.0
+
+[params.water_light_falloff]
+label = "Depth Light Falloff"
+value = 1.400
+default = 1.400
+min = 0.0
+max = 4.0
+
+[params.water_density]
+label = "Water Density"
+value = -0.150
+default = -0.150
+min = -1.0
+max = 1.0
+
+[params.air_density]
+label = "Air Density"
+value = 0.000
+default = 0.000
+min = -1.0
+max = 1.0
+
+[params.air_viscosity]
+label = "Air Drag / Viscosity"
+value = 0.100
+default = 0.100
+min = 0.0
+max = 1.0
+
+[params.air_gravity_mult]
+label = "Air Gravity Multiplier"
+value = 1.000
+default = 1.000
+min = 0.0
+max = 3.0
+
+[params.food_spawn_zone]
+label = "Food Spawn Zone (0=All, 1=Water, 2=Air)"
+value = 0.000
+default = 0.000
+min = 0.0
+max = 2.0
+
+[params.food_gravity_mult]
+label = "Food Gravity"
+value = -0.400
+default = -0.400
+min = -2.0
+max = 2.0
+
+[params.surface_wave]
+label = "Surface Wave / Ripple"
+value = 0.000
+default = 0.000
+min = 0.0
+max = 1.0

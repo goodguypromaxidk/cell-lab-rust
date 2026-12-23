@@ -1,0 +1,196 @@
+@'
+use std::fs;
+
+fn replace_once(src: &mut String, old: &str, new: &str, label: &str) {
+    assert!(src.contains(old), "Failed to match block: {}", label);
+    *src = src.replacen(old, new, 1);
+}
+
+fn main() {
+    // 1. Update src/ui.rs
+    let mut ui = fs::read_to_string("src/ui.rs").expect("read src/ui.rs").replace("\r\n", "\n");
+    replace_once(
+        &mut ui,
+        "use std::collections::{HashMap, VecDeque};",
+        "use std::collections::{HashMap, HashSet, VecDeque};",
+        "import HashSet in ui.rs",
+    );
+    replace_once(
+        &mut ui,
+        "    pub genome: Arc<Genome>,\n    pub history: VecDeque<(f64, usize)>,\n}",
+        "    pub genome: Arc<Genome>,\n    pub member_ptrs: HashSet<usize>,\n    pub history: VecDeque<(f64, usize)>,\n}",
+        "add member_ptrs to SpeciesEntry",
+    );
+
+    let old_update = r#"        for (&ptr, &(count, sample_idx)) in &tally {
+            if let Some(&ei) = self.species_index_map.get(&ptr) {
+                let entry = &mut self.species_entries[ei];
+                entry.current_count += count;
+                if entry.current_count > entry.peak_count { entry.peak_count = entry.current_count; }
+            } else {
+                let cand_g = &world.cells[sample_idx].genome;
+                if let Some((ei, _)) = self.species_entries.iter().enumerate().find(|(_, e)| is_same_species_cluster(&e.genome, cand_g)) {
+                    self.species_index_map.insert(ptr, ei);
+                    let entry = &mut self.species_entries[ei];
+                    entry.current_count += count;
+                    if entry.current_count > entry.peak_count { entry.peak_count = entry.current_count; }
+                    continue;
+                }
+                if self.species_entries.len() >= MAX_TRACKED_SPECIES {
+                    let evict_idx = self.species_entries.iter().enumerate()
+                        .filter(|(_, e)| e.current_count == 0 && Some(Arc::as_ptr(&e.genome) as usize) != hl_ptr)
+                        .min_by(|(_, a), (_, b)| {
+                            a.peak_count.cmp(&b.peak_count).then_with(|| {
+                                a.first_seen_time.partial_cmp(&b.first_seen_time).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        })
+                        .map(|(i, _)| i);
+                    if let Some(ei) = evict_idx {
+                        self.species_entries.remove(ei);
+                        self.species_index_map.clear();
+                        for (i, e) in self.species_entries.iter().enumerate() {
+                            self.species_index_map.insert(Arc::as_ptr(&e.genome) as usize, i);
+                        }
+                    }
+                }
+                if self.species_entries.len() < MAX_TRACKED_SPECIES {
+                    let g = Arc::clone(&world.cells[sample_idx].genome);
+                    let id = self.next_species_id;
+                    self.next_species_id += 1;
+                    let name = auto_species_name(id, &g);
+                    let color = g.modes[g.initial_mode.min(MAX_MODES - 1)].color;
+                    let new_idx = self.species_entries.len();
+                    self.species_entries.push(SpeciesEntry {
+                        species_id: id,
+                        name,
+                        color,
+                        current_count: count,
+                        peak_count: count,
+                        first_seen_time: world.time,
+                        genome: g,
+                        history: VecDeque::with_capacity(SPECIES_HISTORY_CAP),
+                    });
+                    self.species_index_map.insert(ptr, new_idx);
+                }
+            }
+        }"#;
+
+    let new_update = r#"        for (&ptr, &(count, sample_idx)) in &tally {
+            if let Some(&ei) = self.species_index_map.get(&ptr) {
+                let entry = &mut self.species_entries[ei];
+                entry.member_ptrs.insert(ptr);
+                entry.genome = Arc::clone(&world.cells[sample_idx].genome);
+                entry.current_count += count;
+                if entry.current_count > entry.peak_count { entry.peak_count = entry.current_count; }
+            } else {
+                let cand_g = &world.cells[sample_idx].genome;
+                if let Some((ei, _)) = self.species_entries.iter().enumerate().find(|(_, e)| is_same_species_cluster(&e.genome, cand_g)) {
+                    self.species_index_map.insert(ptr, ei);
+                    let entry = &mut self.species_entries[ei];
+                    entry.member_ptrs.insert(ptr);
+                    entry.genome = Arc::clone(cand_g);
+                    entry.current_count += count;
+                    if entry.current_count > entry.peak_count { entry.peak_count = entry.current_count; }
+                    continue;
+                }
+                if self.species_entries.len() >= MAX_TRACKED_SPECIES {
+                    let evict_idx = self.species_entries.iter().enumerate()
+                        .filter(|(_, e)| e.current_count == 0 && hl_ptr.map_or(true, |hp| !e.member_ptrs.contains(&hp)))
+                        .min_by(|(_, a), (_, b)| {
+                            a.peak_count.cmp(&b.peak_count).then_with(|| {
+                                a.first_seen_time.partial_cmp(&b.first_seen_time).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        })
+                        .map(|(i, _)| i);
+                    if let Some(ei) = evict_idx {
+                        self.species_entries.remove(ei);
+                        self.species_index_map.clear();
+                        for (i, e) in self.species_entries.iter().enumerate() {
+                            for &mp in &e.member_ptrs {
+                                self.species_index_map.insert(mp, i);
+                            }
+                        }
+                    }
+                }
+                if self.species_entries.len() < MAX_TRACKED_SPECIES {
+                    let g = Arc::clone(&world.cells[sample_idx].genome);
+                    let id = self.next_species_id;
+                    self.next_species_id += 1;
+                    let name = auto_species_name(id, &g);
+                    let color = g.modes[g.initial_mode.min(MAX_MODES - 1)].color;
+                    let new_idx = self.species_entries.len();
+                    let mut member_ptrs = HashSet::new();
+                    member_ptrs.insert(ptr);
+                    self.species_entries.push(SpeciesEntry {
+                        species_id: id,
+                        name,
+                        color,
+                        current_count: count,
+                        peak_count: count,
+                        first_seen_time: world.time,
+                        genome: g,
+                        member_ptrs,
+                        history: VecDeque::with_capacity(SPECIES_HISTORY_CAP),
+                    });
+                    self.species_index_map.insert(ptr, new_idx);
+                }
+            }
+        }"#;
+    replace_once(&mut ui, old_update, new_update, "update_species_tracker member_ptrs");
+
+    replace_once(
+        &mut ui,
+        "    pub fn active_challenge_def(&self) -> Option<&ChallengeDef> {",
+        "    pub fn highlighted_species_ptrs(&self) -> Option<&HashSet<usize>> {\n        let hl = self.highlighted_species_genome?;\n        self.species_entries.iter().find(|e| e.member_ptrs.contains(&hl) || (Arc::as_ptr(&e.genome) as usize) == hl).map(|e| &e.member_ptrs)\n    }\n\n    pub fn active_challenge_def(&self) -> Option<&ChallengeDef> {",
+        "add highlighted_species_ptrs",
+    );
+    fs::write("src/ui.rs", ui).expect("write src/ui.rs");
+
+    // 2. Update src/renderer.rs
+    let mut ren = fs::read_to_string("src/renderer.rs").expect("read src/renderer.rs").replace("\r\n", "\n");
+    ren = format!("use std::collections::HashSet;\n{}", ren);
+    replace_once(
+        &mut ren,
+        "enum HighlightPass {\n    All,\n    DimmedExcept(usize),\n    OnlyMatching(usize),\n}",
+        "enum HighlightPass<'a> {\n    All,\n    DimmedExcept(&'a HashSet<usize>),\n    OnlyMatching(&'a HashSet<usize>),\n}",
+        "HighlightPass HashSet",
+    );
+    replace_once(&mut ren, "impl HighlightPass {", "impl<'a> HighlightPass<'a> {", "impl HighlightPass");
+    replace_once(
+        &mut ren,
+        "            HighlightPass::DimmedExcept(target) => ptr != target,\n            HighlightPass::OnlyMatching(target) => ptr == target,",
+        "            HighlightPass::DimmedExcept(targets) => !targets.contains(&ptr),\n            HighlightPass::OnlyMatching(targets) => targets.contains(&ptr),",
+        "HighlightPass cell ptr match",
+    );
+    replace_once(
+        &mut ren,
+        "            HighlightPass::DimmedExcept(target) => pa != target && pb != target,\n            HighlightPass::OnlyMatching(target) => pa == target || pb == target,",
+        "            HighlightPass::DimmedExcept(targets) => !targets.contains(&pa) && !targets.contains(&pb),\n            HighlightPass::OnlyMatching(targets) => targets.contains(&pa) || targets.contains(&pb),",
+        "HighlightPass bond ptr match",
+    );
+    replace_once(
+        &mut ren,
+        "        highlighted_species: Option<usize>,",
+        "        highlighted_species: Option<&HashSet<usize>>,",
+        "render_world signature",
+    );
+    replace_once(
+        &mut ren,
+        "            Some(target) => {\n                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, HighlightPass::DimmedExcept(target), 0.20);\n                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, HighlightPass::OnlyMatching(target), 1.0);\n            }",
+"            Some(targets) => {\n                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, HighlightPass::DimmedExcept(targets), 0.20);\n                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, HighlightPass::OnlyMatching(targets), 1.0);\n            }",
+"render_world match",
+);
+fs::write("src/renderer.rs", ren).expect("write src/renderer.rs");
+// 3. Update src/main.rs
+let mut main_rs = fs::read_to_string("src/main.rs").expect("read src/main.rs").replace("\r\n", "\n");
+replace_once(
+&mut main_rs,
+"ui.highlighted_species_genome,",
+"ui.highlighted_species_ptrs(),",
+"main.rs highlighted_species_ptrs",
+);
+fs::write("src/main.rs", main_rs).expect("write src/main.rs");
+println!("Fixed clustered species Highlight & pointer persistence!");
+}
+'@ | Set-Content "patch_hl.rs" -Encoding UTF8
+rustc patch_hl.rs -o patch_hl.exe; .\patch_hl.exe; Remove-Item patch_hl.rs, patch_hl.exe; cargo run --release

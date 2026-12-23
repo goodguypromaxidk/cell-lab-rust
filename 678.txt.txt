@@ -1,0 +1,255 @@
+@'
+use std::fs;
+
+fn replace_once(src: &mut String, old: &str, new: &str, label: &str) {
+    assert!(src.contains(old), "Failed to match block: {}", label);
+    *src = src.replacen(old, new, 1);
+}
+
+fn main() {
+    let mut ui = fs::read_to_string("src/ui.rs").expect("read src/ui.rs").replace("\r\n", "\n");
+
+    // 1. Add embedded original Cell Lab PNG atlas using OnceLock + Texture2D::from_file_with_format
+    let atlas_code = r#"use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+
+struct CellLabIcons {
+    tool_cell: Texture2D,
+    tool_add: Texture2D,
+    tool_remove: Texture2D,
+    tool_move: Texture2D,
+    tool_info: Texture2D,
+    temp_low: Texture2D,
+    temp_slow: Texture2D,
+    temp_medium: Texture2D,
+    temp_high: Texture2D,
+    plate: Texture2D,
+    plate_clear: Texture2D,
+    plate_load: Texture2D,
+    plate_save: Texture2D,
+    check_off: Texture2D,
+    check_on: Texture2D,
+    radio_off: Texture2D,
+    radio_on: Texture2D,
+    ic_back: Texture2D,
+}
+
+fn load_icon_tex(bytes: &[u8]) -> Texture2D {
+    let tex = Texture2D::from_file_with_format(bytes, Some(ImageFormat::Png));
+    tex.set_filter(FilterMode::Linear);
+    tex
+}
+
+fn cell_lab_icons() -> &'static CellLabIcons {
+    static ICONS: OnceLock<CellLabIcons> = OnceLock::new();
+    ICONS.get_or_init(|| CellLabIcons {
+        tool_cell: load_icon_tex(include_bytes!("../assets/drawable/tool_cell.png")),
+        tool_add: load_icon_tex(include_bytes!("../assets/drawable/tool_add.png")),
+        tool_remove: load_icon_tex(include_bytes!("../assets/drawable/tool_remove.png")),
+        tool_move: load_icon_tex(include_bytes!("../assets/drawable/tool_move.png")),
+        tool_info: load_icon_tex(include_bytes!("../assets/drawable/tool_info.png")),
+        temp_low: load_icon_tex(include_bytes!("../assets/drawable/temp_low.png")),
+        temp_slow: load_icon_tex(include_bytes!("../assets/drawable/temp_slow.png")),
+        temp_medium: load_icon_tex(include_bytes!("../assets/drawable/temp_medium.png")),
+        temp_high: load_icon_tex(include_bytes!("../assets/drawable/temp_high.png")),
+        plate: load_icon_tex(include_bytes!("../assets/drawable/plate.png")),
+        plate_clear: load_icon_tex(include_bytes!("../assets/drawable/plate_clear.png")),
+        plate_load: load_icon_tex(include_bytes!("../assets/drawable/plate_load.png")),
+        plate_save: load_icon_tex(include_bytes!("../assets/drawable/plate_save.png")),
+        check_off: load_icon_tex(include_bytes!("../assets/drawable/abc_btn_check_to_on_mtrl_000.png")),
+        check_on: load_icon_tex(include_bytes!("../assets/drawable/abc_btn_check_to_on_mtrl_015.png")),
+        radio_off: load_icon_tex(include_bytes!("../assets/drawable/abc_btn_radio_to_on_mtrl_000.png")),
+        radio_on: load_icon_tex(include_bytes!("../assets/drawable/abc_btn_radio_to_on_mtrl_015.png")),
+        ic_back: load_icon_tex(include_bytes!("../assets/drawable/abc_ic_ab_back_mtrl_am_alpha.png")),
+    })
+}
+
+fn draw_icon_tex(tex: &Texture2D, x: f32, y: f32, size: f32, tint: Color) {
+    draw_texture_ex(
+        tex,
+        x,
+        y,
+        tint,
+        DrawTextureParams {
+            dest_size: Some(vec2(size, size)),
+            ..Default::default()
+        },
+    );
+}
+"#;
+    replace_once(&mut ui, "use std::collections::{HashMap, VecDeque};", atlas_code, "add CellLabIcons atlas");
+
+    // 2. Upgrade Top Action Bar to render original Cell Lab PNG icons (temp_*, tool_*, plate_clear, ic_back)
+    let old_top_bar = r#"        if sw >= 1270.0 {
+            for (spd, lbl, w) in [(TempSpeed::Freeze, "Freeze", 54.0), (TempSpeed::SlowObserve, "0.5x", 50.0), (TempSpeed::Observe, "1x", 44.0), (TempSpeed::Incubate, "5x", 44.0), (TempSpeed::Warp, "Warp 20x", 76.0)] {
+                if draw_flat_button(x, 7.0, w, 30.0, lbl, self.temp_speed == spd, false, enabled) { self.temp_speed = spd; }
+                x += w + 4.0;
+            }
+        } else {
+            let btn_rect = Rect::new(x, 7.0, 148.0, 30.0);
+            if draw_flat_button(btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, &format!("Temp: {} v", self.temp_speed.short_label()), self.dropdown == ActiveDropdown::TopTemp, false, enabled) {
+                self.open_dropdown(ActiveDropdown::TopTemp, btn_rect);
+                opened_dd = true;
+            }
+            x += 154.0;
+        }
+        draw_line(x + 2.0, 6.0, x + 2.0, TOP_BAR_H - 6.0, 1.0, COL_DISABLED_BORDER);
+        x += 8.0;
+
+        let tool_rect = Rect::new(x, 7.0, 186.0, 30.0);
+        if draw_flat_button(tool_rect.x, tool_rect.y, tool_rect.w, tool_rect.h, &format!("Tool: {} v", self.mic_tool.label()), self.dropdown == ActiveDropdown::TopTool, false, enabled) {
+            self.open_dropdown(ActiveDropdown::TopTool, tool_rect);
+            opened_dd = true;
+        }
+        x += tool_rect.w + 6.0;
+        if draw_flat_button(x, 7.0, 68.0, 30.0, "Sterilize", false, false, enabled) {
+            out.sterilize_requested = true;
+            self.selected_cell = None;
+        }
+        x += 72.0;
+        if draw_flat_button(x, 7.0, 78.0, 30.0, "Main Menu", false, false, enabled) {
+            self.app_state = AppState::Menu;
+            self.close_dropdown();
+        }"#;
+
+    let new_top_bar = r#"        let icons = cell_lab_icons();
+        let temp_icon = |spd: TempSpeed| -> &'static Texture2D {
+            match spd {
+                TempSpeed::Freeze => &icons.temp_low,
+                TempSpeed::SlowObserve => &icons.temp_slow,
+                TempSpeed::Observe => &icons.temp_medium,
+                TempSpeed::Incubate | TempSpeed::Warp => &icons.temp_high,
+            }
+        };
+        let tool_icon = |tool: MicTool| -> &'static Texture2D {
+            match tool {
+                MicTool::PlaceCell => &icons.tool_cell,
+                MicTool::FeedBoost => &icons.tool_add,
+                MicTool::KillRemove => &icons.tool_remove,
+                MicTool::MoveDrag => &icons.tool_move,
+                MicTool::CellDiagnostics => &icons.tool_info,
+            }
+        };
+
+        if sw >= 1270.0 {
+            for (spd, lbl, w) in [(TempSpeed::Freeze, "Freeze", 74.0), (TempSpeed::SlowObserve, "0.5x", 64.0), (TempSpeed::Observe, "1x", 56.0), (TempSpeed::Incubate, "5x", 56.0), (TempSpeed::Warp, "20x", 60.0)] {
+                if draw_icon_flat_button(x, 7.0, w, 30.0, Some(temp_icon(spd)), lbl, self.temp_speed == spd, false, enabled) { self.temp_speed = spd; }
+                x += w + 4.0;
+            }
+        } else {
+            let btn_rect = Rect::new(x, 7.0, 148.0, 30.0);
+            if draw_icon_flat_button(btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, Some(temp_icon(self.temp_speed)), &format!("{} v", self.temp_speed.short_label()), self.dropdown == ActiveDropdown::TopTemp, false, enabled) {
+                self.open_dropdown(ActiveDropdown::TopTemp, btn_rect);
+                opened_dd = true;
+            }
+            x += 154.0;
+        }
+        draw_line(x + 2.0, 6.0, x + 2.0, TOP_BAR_H - 6.0, 1.0, COL_DISABLED_BORDER);
+        x += 8.0;
+
+        let tool_rect = Rect::new(x, 7.0, 178.0, 30.0);
+        if draw_icon_flat_button(tool_rect.x, tool_rect.y, tool_rect.w, tool_rect.h, Some(tool_icon(self.mic_tool)), &format!("{} v", self.mic_tool.label()), self.dropdown == ActiveDropdown::TopTool, false, enabled) {
+            self.open_dropdown(ActiveDropdown::TopTool, tool_rect);
+            opened_dd = true;
+        }
+        x += tool_rect.w + 6.0;
+        if draw_icon_flat_button(x, 7.0, 86.0, 30.0, Some(&icons.plate_clear), "Sterilize", false, false, enabled) {
+            out.sterilize_requested = true;
+            self.selected_cell = None;
+        }
+        x += 90.0;
+        if draw_icon_flat_button(x, 7.0, 74.0, 30.0, Some(&icons.ic_back), "Menu", false, false, enabled) {
+            self.app_state = AppState::Menu;
+            self.close_dropdown();
+        }
+        let _ = (&icons.plate, &icons.plate_load, &icons.plate_save);"#;
+    replace_once(&mut ui, old_top_bar, new_top_bar, "top action bar PNG icons");
+
+    // 3. Upgrade checkboxes & radio buttons to render original Android Material/Holo PNG sprites
+    let old_widgets = r#"#[allow(clippy::too_many_arguments)]
+fn draw_checkbox_clipped_muted(x: f32, y: f32, w: f32, label: &str, checked: bool, clip_top: f32, clip_bot: f32, enabled: bool, muted: bool) -> Option<bool> {
+    if y + 24.0 < clip_top || y > clip_bot { return None; }
+    let mouse: Vec2 = mouse_position().into();
+    let hov = enabled && point_in_rect(mouse, x, y, w, 24.0);
+    let (bx, by) = (x, y + 4.0);
+    draw_rectangle(bx, by, 16.0, 16.0, COL_BG);
+    let border_col = if muted { Color::new(0.28, 0.28, 0.28, 1.0) } else if checked || hov { COL_BORDER } else { COL_BUTTON };
+    draw_rectangle_lines(bx, by, 16.0, 16.0, 1.5, border_col);
+    if checked { draw_rectangle(bx + 3.0, by + 3.0, 10.0, 10.0, if muted { COL_DISABLED_HL } else { COL_HIGHLIGHT }); }
+    let text_col = if hov { COL_HIGHLIGHT } else if muted { Color::new(0.55, 0.55, 0.55, 1.0) } else { COL_TEXT };
+    draw_text(label, bx + 24.0, y + 17.0, 15.0, text_col);
+    if hov && is_mouse_button_pressed(MouseButton::Left) { Some(!checked) } else { None }
+}
+
+fn draw_radio(x: f32, y: f32, w: f32, label: &str, selected: bool, enabled: bool) -> bool {
+    let mouse: Vec2 = mouse_position().into();
+    let hov = enabled && point_in_rect(mouse, x, y, w, 24.0);
+    let (cx, cy) = (x + 9.0, y + 12.0);
+    draw_circle(cx, cy, 8.0, COL_BG);
+    draw_circle_lines(cx, cy, 8.0, 1.5, if selected || hov { COL_BORDER } else { COL_BUTTON });
+    if selected { draw_circle(cx, cy, 4.5, COL_HIGHLIGHT); }
+    draw_text(label, x + 24.0, y + 17.0, 15.0, if selected { COL_HIGHLIGHT } else { COL_TEXT });
+    hov && is_mouse_button_pressed(MouseButton::Left)
+}"#;
+
+    let new_widgets = r#"#[allow(clippy::too_many_arguments)]
+fn draw_icon_flat_button(x: f32, y: f32, w: f32, h: f32, icon: Option<&Texture2D>, label: &str, accent: bool, danger: bool, enabled: bool) -> bool {
+let mouse: Vec2 = mouse_position().into();
+let hov = enabled && point_in_rect(mouse, x, y, w, h);
+let down = hov && is_mouse_button_down(MouseButton::Left);
+let bg = if danger { if hov { Color::new(0.55, 0.16, 0.16, 1.0) } else { Color::new(0.40, 0.13, 0.13, 1.0) } }
+else if accent { if hov { Color::new(0.24, 0.45, 0.08, 1.0) } else { Color::new(0.18, 0.36, 0.06, 1.0) } }
+else if down { COL_BUTTON_DOWN } else if hov { COL_BUTTON_HOVER } else { COL_BUTTON };
+draw_rectangle(x, y, w, h, bg);
+draw_rectangle_lines(x, y, w, h, 1.0, if accent { COL_HIGHLIGHT } else if hov { COL_BORDER } else { Color::new(0.16, 0.16, 0.16, 1.0) });
+let txt_col = if accent { COL_HIGHLIGHT } else { COL_TEXT };
+if let Some(tex) = icon {
+let icon_sz = (h - 8.0).clamp(14.0, 22.0);
+let tw = measure_text(label, None, 15, 1.0).width;
+let total_w = icon_sz + 5.0 + tw;
+let start_x = x + ((w - total_w) * 0.5).max(5.0);
+draw_icon_tex(tex, start_x, y + (h - icon_sz) * 0.5, icon_sz, if accent { COL_HIGHLIGHT } else { WHITE });
+draw_text(label, start_x + icon_sz + 5.0, y + h * 0.5 + 5.0, 15.0, txt_col);
+} else {
+let tw = measure_text(label, None, 15, 1.0).width;
+draw_text(label, x + (w - tw).max(4.0) * 0.5, y + h * 0.5 + 5.0, 15.0, txt_col);
+}
+hov && is_mouse_button_pressed(MouseButton::Left)
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_checkbox_clipped_muted(x: f32, y: f32, w: f32, label: &str, checked: bool, clip_top: f32, clip_bot: f32, enabled: bool, muted: bool) -> Option {
+if y + 24.0 < clip_top || y > clip_bot { return None; }
+let mouse: Vec2 = mouse_position().into();
+let hov = enabled && point_in_rect(mouse, x, y, w, 24.0);
+let icons = cell_lab_icons();
+let tex = if checked { &icons.check_on } else { &icons.check_off };
+let tint = if muted {
+Color::new(0.45, 0.45, 0.45, 0.75)
+} else if checked {
+COL_HIGHLIGHT
+} else if hov {
+WHITE
+} else {
+Color::new(0.78, 0.78, 0.78, 1.0)
+};
+draw_icon_tex(tex, x - 2.0, y + 1.0, 22.0, tint);
+let text_col = if hov { COL_HIGHLIGHT } else if muted { Color::new(0.55, 0.55, 0.55, 1.0) } else { COL_TEXT };
+draw_text(label, x + 24.0, y + 17.0, 15.0, text_col);
+if hov && is_mouse_button_pressed(MouseButton::Left) { Some(!checked) } else { None }
+}
+fn draw_radio(x: f32, y: f32, w: f32, label: &str, selected: bool, enabled: bool) -> bool {
+let mouse: Vec2 = mouse_position().into();
+let hov = enabled && point_in_rect(mouse, x, y, w, 24.0);
+let icons = cell_lab_icons();
+let tex = if selected { &icons.radio_on } else { &icons.radio_off };
+let tint = if selected { COL_HIGHLIGHT } else if hov { WHITE } else { Color::new(0.78, 0.78, 0.78, 1.0) };
+draw_icon_tex(tex, x - 2.0, y + 1.0, 22.0, tint);
+draw_text(label, x + 24.0, y + 17.0, 15.0, if selected { COL_HIGHLIGHT } else { COL_TEXT });
+hov && is_mouse_button_pressed(MouseButton::Left)
+}"#;
+replace_once(&mut ui, old_widgets, new_widgets, "checkbox and radio PNG sprites");
+fs::write("src/ui.rs", ui).expect("write src/ui.rs");
+println!("Embedded original Cell Lab PNGs into src/ui.rs!");
+}
+'@ | Set-Content "patch_png_ui.rs" -Encoding UTF8
+rustc patch_png_ui.rs -o patch_png_ui.exe; .\patch_png_ui.exe; Remove-Item patch_png_ui.rs, patch_png_ui.exe; cargo run --release

@@ -1,0 +1,9 @@
+﻿/target/
+*.bak
+*.err.bak
+/saves/
+settings.toml
+assets/audio/*
+!assets/audio/.gitkeep
+assets/challenges/*
+!assets/challenges/.gitkeep

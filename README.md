@@ -1,6 +1,6 @@
 ﻿# Cell Lab (Unofficial Rust PC Port)
 
-> **Disclaimer & Credit:** This is an **unofficial, fan-made open-source PC port** of **Cell Lab: Evolution Sandbox**, originally created by **Petter Säterskog**. This project is not affiliated with, endorsed by, or maintained by Petter Säterskog—all credit for the original game design, simulation mechanics, and concept belongs to him.
+> **Disclaimer & Credit:** This is an **unofficial, fan-made open-source PC port** of **Cell Lab: Evolution Sandbox**, **https://cell-lab.net/** originally created by **Petter Säterskog**. This project is not affiliated with, endorsed by, or maintained by Petter Säterskog—all credit for the original game design, simulation mechanics, and concept belongs to him.
 
 A high-performance open-source PC port of **Cell Lab** written in Rust + `macroquad`, featuring 1:1 Android `.substrate` / `.genome` binary compatibility, multi-threaded spatial physics (up to `500x` warp), and built-in Lua 5.4, GLSL shader, and audio modding.
 

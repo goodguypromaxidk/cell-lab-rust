@@ -76,6 +76,7 @@ impl SpatialHashGrid {
     {
         let target_buckets = count
             .saturating_mul(4)
+            .min(MAX_HASH_BUCKETS)
             .next_power_of_two()
             .clamp(MIN_HASH_BUCKETS, MAX_HASH_BUCKETS);
         if target_buckets > self.heads.len() || target_buckets.saturating_mul(4) <= self.heads.len()
@@ -84,13 +85,17 @@ impl SpatialHashGrid {
             self.mask = target_buckets - 1;
         }
         self.heads.fill(-1);
-        if self.next.len() < count {
-            self.next.resize(count, -1);
+        let insert_count = count.min(i32::MAX as usize);
+        if self.next.len() < insert_count {
+            self.next.resize(insert_count, -1);
         }
 
         let mask = self.mask;
-        for i in 0..count {
+        for i in 0..insert_count {
             let (x, y) = pos_fn(i);
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
             let (ix, iy) = self.bucket_coords(x, y);
             let h = Self::hash_with_mask(ix, iy, mask);
             self.next[i] = self.heads[h];
@@ -105,7 +110,7 @@ impl SpatialHashGrid {
     where
         F: FnMut(usize) -> bool,
     {
-        if max_checks == 0 {
+        if max_checks == 0 || !x.is_finite() || !y.is_finite() {
             return;
         }
         let (cx, cy) = self.bucket_coords(x, y);
@@ -127,7 +132,7 @@ impl SpatialHashGrid {
         let mask = self.mask;
 
         for &(dx, dy) in &OFFSETS {
-            let h = Self::hash_with_mask(cx + dx, cy + dy, mask);
+            let h = Self::hash_with_mask(cx.wrapping_add(dx), cy.wrapping_add(dy), mask);
             let mut duplicate = false;
             for k in 0..seen_count {
                 if seen[k] == h {
@@ -144,6 +149,9 @@ impl SpatialHashGrid {
             let mut cur = self.heads[h];
             while cur >= 0 {
                 let idx = cur as usize;
+                if idx >= self.next.len() {
+                    break;
+                }
                 cur = self.next[idx];
                 checks += 1;
                 if visitor(idx) || checks >= max_checks {
@@ -160,7 +168,7 @@ impl SpatialHashGrid {
     where
         F: FnMut(usize) -> bool,
     {
-        if max_checks == 0 {
+        if max_checks == 0 || !x.is_finite() || !y.is_finite() {
             return;
         }
         let (cx, cy) = self.bucket_coords(x, y);
@@ -198,7 +206,7 @@ impl SpatialHashGrid {
         let mask = self.mask;
 
         for &(dx, dy) in &OFFSETS {
-            let h = Self::hash_with_mask(cx + dx, cy + dy, mask);
+            let h = Self::hash_with_mask(cx.wrapping_add(dx), cy.wrapping_add(dy), mask);
             let mut duplicate = false;
             for k in 0..seen_count {
                 if seen[k] == h {
@@ -215,6 +223,9 @@ impl SpatialHashGrid {
             let mut cur = self.heads[h];
             while cur >= 0 {
                 let idx = cur as usize;
+                if idx >= self.next.len() {
+                    break;
+                }
                 cur = self.next[idx];
                 checks += 1;
                 if visitor(idx) || checks >= max_checks {

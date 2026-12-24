@@ -1,12 +1,46 @@
--- PC Dev Blog Entry 9: Air / Water Surface + Underwater Sunlight Depth Falloff
--- Live parameters are read directly from mod.toml [params.*] via mod.get_param(name).
+local get_param = mod.get_param
+local dish_radius = world.dish_radius
+local apply_zone = world.apply_cell_zone_physics
+
+local acc_dt = 0.0
+local force_sync = true
 
 local function current_surface_y()
-    local level = mod.get_param("surface_y") or 0.0
-    return level * world.dish_radius()
+    local level = get_param("surface_y") or 0.0
+    return level * dish_radius()
+end
+
+local function push_zone_params()
+    local cfg = world.get_config()
+    if math.abs(cfg.gravity or 0.0) < 0.02 then
+        world.set_config({ gravity = 0.35 })
+    end
+    local surface_y           = current_surface_y()
+    local water_density       = get_param("water_density") or -0.15
+    local air_density         = get_param("air_density") or 0.0
+    local air_viscosity       = get_param("air_viscosity") or 0.10
+    local air_grav_mult       = get_param("air_gravity_mult") or 1.0
+    local surface_light       = get_param("surface_light") or 1.0
+    local water_light_falloff = get_param("water_light_falloff") or 1.4
+    local food_spawn_zone     = get_param("food_spawn_zone") or 0.0
+    local food_gravity_mult   = get_param("food_gravity_mult") or -0.4
+
+    apply_zone(
+        surface_y,
+        air_density,
+        air_viscosity,
+        air_grav_mult,
+        water_density,
+        surface_light,
+        water_light_falloff,
+        food_spawn_zone,
+        food_gravity_mult
+    )
 end
 
 function on_start()
+    force_sync = true
+    acc_dt = 0.0
     local cfg = world.get_config()
     local patch = {}
     local msg = "Air/Water Surface active"
@@ -20,39 +54,27 @@ function on_start()
     if next(patch) ~= nil then
         world.set_config(patch)
     end
+    push_zone_params()
     world.set_toast(msg, false)
 end
 
 function on_step(dt)
-    local surface_y           = current_surface_y()
-    local water_density       = mod.get_param("water_density") or -0.15
-    local air_density         = mod.get_param("air_density") or 0.0
-    local air_viscosity       = mod.get_param("air_viscosity") or 0.10
-    local air_grav_mult       = mod.get_param("air_gravity_mult") or 1.0
-    local surface_light       = mod.get_param("surface_light") or 1.0
-    local water_light_falloff = mod.get_param("water_light_falloff") or 1.4
-    local food_spawn_zone     = mod.get_param("food_spawn_zone") or 0.0
-    local food_gravity_mult   = mod.get_param("food_gravity_mult") or -0.4
-
-    world.apply_cell_zone_physics(
-        surface_y,
-        air_density,
-        air_viscosity,
-        air_grav_mult,
-        water_density,
-        surface_light,
-        water_light_falloff,
-        food_spawn_zone,
-        food_gravity_mult
-    )
+    -- Only re-read slider params every ~0.05 sim-hours instead of locking Mutex 11x per warp substep
+    if not force_sync then
+        acc_dt = acc_dt + dt
+        if acc_dt < 0.05 then return end
+    end
+    acc_dt = 0.0
+    force_sync = false
+    push_zone_params()
 end
 
 function on_draw()
     local surface_y           = current_surface_y()
-    local wd                  = math.max(0.0, math.min(1.0, mod.get_param("water_darkness") or 0.45))
-    local surface_light       = mod.get_param("surface_light") or 1.0
-    local water_light_falloff = mod.get_param("water_light_falloff") or 1.4
-    local surface_wave        = mod.get_param("surface_wave") or 0.0
+    local wd                  = math.max(0.0, math.min(1.0, get_param("water_darkness") or 0.45))
+    local surface_light       = get_param("surface_light") or 1.0
+    local water_light_falloff = get_param("water_light_falloff") or 1.4
+    local surface_wave        = get_param("surface_wave") or 0.0
 
     -- Water zone palette: rgb(0.58, 0.59, 0.80) at default water_darkness = 0.45
     local wr, wg, wb

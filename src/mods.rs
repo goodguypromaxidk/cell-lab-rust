@@ -1032,7 +1032,7 @@ fn register_lua_api(lua: &Lua, globals: &Table, state: &Arc<Mutex<LuaSharedState
                     }
                     let gm = air_gravity_mult.unwrap_or(1.0);
                     let gm = if gm.is_finite() {
-                        gm.clamp(-4.0, 4.0)
+                        gm.clamp(-10.0, 10.0)
                     } else {
                         1.0
                     };
@@ -1044,7 +1044,7 @@ fn register_lua_api(lua: &Lua, globals: &Table, state: &Arc<Mutex<LuaSharedState
                         .map(|v| v.clamp(0.0, 2.0));
                     let wlf = water_light_falloff
                         .filter(|v| v.is_finite())
-                        .map(|v| v.clamp(0.0, 4.0));
+                        .map(|v| v.clamp(0.0, 12.0));
                     let fsz = food_spawn_zone
                         .filter(|v| v.is_finite())
                         .map(|v| v.round().clamp(0.0, 2.0) as u8)

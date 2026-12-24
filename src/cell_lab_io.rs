@@ -2599,6 +2599,7 @@ fn load_external_android_substrate(
 }
 
 pub fn load_android_substrate(path: &Path, world: &mut World) -> Result<(), String> {
+    world.reset_gpu_state();
     let raw = fs::read(path).map_err(|e| format!("Failed to read substrate file: {}", e))?;
     if raw.is_empty() {
         return Err("Substrate file is empty".to_string());

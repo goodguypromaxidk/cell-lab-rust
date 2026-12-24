@@ -225,7 +225,7 @@ impl Cell {
         if c.cell_type == CellType::Keratinocyte {
             return true;
         }
-        for b in 0..c.bond_count {
+        for b in 0..c.bond_count.min(MAX_BONDS) {
             let partner = c.bonds[b].partner;
             if partner < cells.len() && cells[partner].cell_type == CellType::Keratinocyte {
                 return true;
@@ -261,7 +261,8 @@ impl Cell {
             }
         }
         self.spin_angle = Self::wrap_angle(self.spin_angle + self.spin_vel * dt);
-        if self.radius > MAX_R
+        if !self.radius.is_finite()
+            || self.radius > MAX_R
             || self.radius < MIN_R
             || self.mass < MIN_MASS
             || self.dna_damage > 1.0
@@ -464,6 +465,7 @@ impl Cell {
 
     #[inline]
     pub fn remove_bond_slot(&mut self, slot: usize) {
+        self.bond_count = self.bond_count.min(MAX_BONDS);
         if slot < self.bond_count {
             self.bond_count -= 1;
             self.bonds[slot] = self.bonds[self.bond_count];
@@ -473,7 +475,7 @@ impl Cell {
 
     #[inline]
     pub fn has_partner(&self, partner: usize) -> bool {
-        for b in 0..self.bond_count {
+        for b in 0..self.bond_count.min(MAX_BONDS) {
             if self.bonds[b].partner == partner {
                 return true;
             }

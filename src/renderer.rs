@@ -3,7 +3,16 @@ use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
-use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
+use rayon::prelude::*;
+
+use macroquad::miniquad::{
+    Bindings, BlendFactor, BlendState, BlendValue, BufferId, BufferLayout, BufferSource,
+    BufferType, BufferUsage, Equation, Pipeline, PipelineParams as MqPipelineParams,
+    RenderingBackend, ShaderMeta, ShaderSource as MqShaderSource, UniformBlockLayout,
+    UniformDesc as MqUniformDesc, UniformType as MqUniformType, UniformsSource,
+    VertexAttribute, VertexFormat, VertexStep,
+};
+use crate::gpu_compute::ComputeMode;
 use macroquad::prelude::*;
 
 use crate::cell::Cell;
@@ -13,6 +22,7 @@ use crate::mods::{LightingConfig, LuaDrawCommand};
 use crate::world::{World, MUTATION_VISUAL_SECS};
 
 pub const SETTINGS_PATH: &str = "settings.toml";
+pub const SETTINGS_JSON_PATH: &str = "settings.json";
 
 pub const WINDOW_PRESETS: [(u32, u32, &str); 4] = [
     (1280, 720, "1280x720"),
@@ -230,6 +240,7 @@ pub struct AppSettings {
     pub master_volume: f32,
     pub sfx_volume: f32,
     pub music_volume: f32,
+    pub compute_mode: ComputeMode,
     pub visual: VisualSettings,
 }
 
@@ -243,6 +254,7 @@ impl Default for AppSettings {
             master_volume: 1.0,
             sfx_volume: 1.0,
             music_volume: 0.65,
+            compute_mode: ComputeMode::Cpu,
             visual: VisualSettings::default(),
         }
     }
@@ -331,8 +343,12 @@ impl AppSettings {
                         }
                     }
                 }
+                "compute_mode" => s.compute_mode = ComputeMode::from_key(v),
                 _ => {}
             }
+        }
+        if let Ok(js) = std::fs::read_to_string(SETTINGS_JSON_PATH) {
+            if let Some(m) = parse_compute_mode_json(&js) { s.compute_mode = m; }
         }
         s
     }
@@ -369,9 +385,17 @@ impl AppSettings {
             self.sfx_volume.clamp(0.0, 1.0),
             self.music_volume.clamp(0.0, 1.0),
         );
+        let json = format!("{{\n  \"compute_mode\": \"{}\"\n}}\n", self.compute_mode.as_key());
+        let _ = std::fs::write(SETTINGS_JSON_PATH, json);
         std::fs::write(SETTINGS_PATH, content)
             .map_err(|e| format!("Failed writing {}: {}", SETTINGS_PATH, e))
     }
+}
+fn parse_compute_mode_json(raw: &str) -> Option<ComputeMode> {
+    let idx = raw.find("\"compute_mode\"")?;
+    let after = raw[idx + 14..].split_once(':')?.1.trim_start();
+    let val = if let Some(rest) = after.strip_prefix('"') { rest.split_once('"')?.0 } else { after.split([',', '}', '\n', '\r']).next()?.trim() };
+    Some(ComputeMode::from_key(val))
 }
 
 fn strip_setting_comment(line: &str) -> &str {
@@ -523,8 +547,9 @@ void main() {
     vec3 sky_rgb = clamp(u_top_color.rgb * sky_gain, 0.0, 1.0);
 
     float depth = max(-dy, 0.0);
+    float norm_depth = depth / max(u_dish_radius, 0.05);
     float falloff = max(u_water_light_falloff, 0.0);
-    float depth_light = clamp(u_surface_light * exp(-depth * falloff), 0.0, 2.0);
+    float depth_light = clamp(u_surface_light * exp(-norm_depth * falloff), 0.0, 2.0);
 
     // Animated diagonal god-ray sunbeams piercing down from the sunlit water surface
     float ray_coord = p.x * 7.5 + depth * 1.15 / max(u_dish_radius, 0.05);
@@ -1330,6 +1355,108 @@ impl<'a> HighlightPass<'a> {
     }
 }
 
+const INST_VERT: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+attribute vec2 a_pos; attribute vec2 a_uv; attribute vec4 i_xform; attribute vec4 i_color; attribute vec4 i_aux;
+uniform mat4 u_mvp;
+varying vec2 uv; varying vec4 v_color; varying vec2 v_aux;
+void main() {
+    float c = cos(i_aux.z); float s = sin(i_aux.z); vec2 loc = a_pos * i_xform.zw;
+    uv = a_uv; v_color = i_color; v_aux = i_aux.xy;
+    gl_Position = u_mvp * vec4(i_xform.xy + vec2(loc.x * c - loc.y * s, loc.x * s + loc.y * c), 0.0, 1.0);
+}"#;
+const FOOD_INST_VERT: &str = r#"#version 100
+#ifdef GL_ES
+precision highp float;
+#endif
+attribute vec2 a_pos; attribute vec2 a_uv; attribute vec4 i_xform; attribute vec4 i_color;
+uniform mat4 u_mvp;
+varying vec2 uv; varying vec4 v_color;
+void main() { uv = a_uv; v_color = i_color; gl_Position = u_mvp * vec4(i_xform.xy + a_pos * i_xform.z, 0.0, 1.0); }"#;
+const FOOD_MIN_FRAG: &str = r#"#version 100
+#ifdef GL_ES
+precision mediump float;
+#endif
+varying vec2 uv; varying vec4 v_color;
+void main() { gl_FragColor = v_color; }"#;
+
+#[repr(C)] #[derive(Clone, Copy, Default)] struct FoodInst { xf: [f32; 4], col: [f32; 4] }
+#[repr(C)] #[derive(Clone, Copy, Default)] struct CellInst { xf: [f32; 4], col: [f32; 4], aux: [f32; 4] }
+#[repr(C)] struct UMvp { mvp: Mat4 }
+#[repr(C)] struct UF1 { mvp: Mat4, a: f32 }
+#[repr(C)] struct UF2 { mvp: Mat4, a: f32, b: f32 }
+#[repr(C)] struct UF4 { mvp: Mat4, a: f32, b: f32, c: f32, d: f32 }
+
+fn mk_inst_pipe(ctx: &mut dyn RenderingBackend, vert: &str, frag: &str, u_list: Vec<MqUniformDesc>, food: bool) -> Pipeline {
+    let sh = ctx.new_shader(MqShaderSource::Glsl { vertex: vert, fragment: frag }, ShaderMeta { images: vec![], uniforms: UniformBlockLayout { uniforms: u_list } }).expect("inst shader");
+    let blend = BlendState::new(Equation::Add, BlendFactor::Value(BlendValue::SourceAlpha), BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
+    let (stride, mut attrs) = if food {
+        (32, vec![VertexAttribute::with_buffer("a_pos", VertexFormat::Float2, 0), VertexAttribute::with_buffer("a_uv", VertexFormat::Float2, 0), VertexAttribute::with_buffer("i_xform", VertexFormat::Float4, 1), VertexAttribute::with_buffer("i_color", VertexFormat::Float4, 1)])
+    } else {
+        (48, vec![VertexAttribute::with_buffer("a_pos", VertexFormat::Float2, 0), VertexAttribute::with_buffer("a_uv", VertexFormat::Float2, 0), VertexAttribute::with_buffer("i_xform", VertexFormat::Float4, 1), VertexAttribute::with_buffer("i_color", VertexFormat::Float4, 1), VertexAttribute::with_buffer("i_aux", VertexFormat::Float4, 1)])
+    };
+    ctx.new_pipeline(&[BufferLayout { stride: 16, ..Default::default() }, BufferLayout { stride, step_func: VertexStep::PerInstance, step_rate: 1 }], &attrs.drain(..).collect::<Vec<_>>(), sh, MqPipelineParams { color_blend: Some(blend), ..Default::default() })
+}
+
+struct GpuInstancer {
+    quad_vb: BufferId, quad_ib: BufferId, food_vb: BufferId, cell_vb: BufferId,
+    food_cap: usize, cell_cap: usize,
+    food_min: Pipeline, food_smooth: Pipeline, tail: Pipeline, adhesin: Pipeline, simple_cell: Pipeline,
+    ov_devor: Pipeline, ov_glue: Pipeline, ov_viro: Pipeline, ov_nitro: Pipeline, ov_stereo: Pipeline, ov_sense: Pipeline, ov_cilio: Pipeline,
+    cell_body: Pipeline,
+    cpu_foods: Vec<FoodInst>, cpu_cells: Vec<CellInst>,
+}
+
+impl GpuInstancer {
+    fn new(ctx: &mut dyn RenderingBackend) -> Self {
+        let qv: [[f32; 4]; 4] = [[-0.5, -0.5, 0.0, 0.0], [0.5, -0.5, 1.0, 0.0], [0.5, 0.5, 1.0, 1.0], [-0.5, 0.5, 0.0, 1.0]];
+        let qi: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let (fc, cc) = (16_384usize, 16_384usize);
+        let um = || vec![MqUniformDesc::new("u_mvp", MqUniformType::Mat4)];
+        let u1 = |n: &str| vec![MqUniformDesc::new("u_mvp", MqUniformType::Mat4), MqUniformDesc::new(n, MqUniformType::Float1)];
+        let u2 = |a: &str, b: &str| vec![MqUniformDesc::new("u_mvp", MqUniformType::Mat4), MqUniformDesc::new(a, MqUniformType::Float1), MqUniformDesc::new(b, MqUniformType::Float1)];
+        let u4 = || vec![MqUniformDesc::new("u_mvp", MqUniformType::Mat4), MqUniformDesc::new("u_pixel_world", MqUniformType::Float1), MqUniformDesc::new("u_cell_kind", MqUniformType::Float1), MqUniformDesc::new("u_time", MqUniformType::Float1), MqUniformDesc::new("u_dim_alpha", MqUniformType::Float1)];
+        let cilio_f = CILIO_FRAG.replace("uniform float u_time;", "").replace("uniform vec2 u_cilia_phase;", "varying vec2 v_aux;").replace("u_cilia_phase", "v_aux");
+        let cell_f = CELL_FRAG.replace("uniform vec2 u_aux;", "varying vec2 v_aux;").replace("u_aux", "v_aux");
+        let mk_ov = |c: &mut dyn RenderingBackend, frag: &str| mk_inst_pipe(c, INST_VERT, frag, u2("u_pixel_world", "u_dim_alpha"), false);
+        Self {
+            quad_vb: ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&qv)),
+            quad_ib: ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&qi)),
+            food_vb: ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::empty::<FoodInst>(fc)),
+            cell_vb: ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::empty::<CellInst>(cc)),
+            food_cap: fc, cell_cap: cc,
+            food_min: mk_inst_pipe(ctx, FOOD_INST_VERT, FOOD_MIN_FRAG, um(), true),
+            food_smooth: mk_inst_pipe(ctx, FOOD_INST_VERT, FOOD_FRAG, u1("u_food_aa"), true),
+            tail: mk_inst_pipe(ctx, INST_VERT, TAIL_FRAG, u2("u_tail_aa", "u_dim_alpha"), false),
+            adhesin: mk_inst_pipe(ctx, INST_VERT, ADHESIN_FRAG, u1("u_dim_alpha"), false),
+            simple_cell: mk_inst_pipe(ctx, INST_VERT, SIMPLE_CELL_FRAG, u1("u_dim_alpha"), false),
+            ov_devor: mk_ov(ctx, DEVOR_FRAG), ov_glue: mk_ov(ctx, GLUE_FRAG), ov_viro: mk_ov(ctx, VIRO_FRAG),
+            ov_nitro: mk_ov(ctx, NITRO_FRAG), ov_stereo: mk_ov(ctx, STEREO_FRAG), ov_sense: mk_ov(ctx, SENSE_FRAG),
+            ov_cilio: mk_ov(ctx, &cilio_f),
+            cell_body: mk_inst_pipe(ctx, INST_VERT, &cell_f, u4(), false),
+            cpu_foods: Vec::with_capacity(fc), cpu_cells: Vec::with_capacity(cc),
+        }
+    }
+    fn draw_foods(&mut self, ctx: &mut dyn RenderingBackend, pipe: Pipeline, u: UniformsSource<'_>) {
+        let n = self.cpu_foods.len(); if n == 0 { return; }
+        if n > self.food_cap { let nc = n.next_power_of_two(); ctx.delete_buffer(self.food_vb); self.food_vb = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::empty::<FoodInst>(nc)); self.food_cap = nc; }
+        ctx.buffer_update(self.food_vb, BufferSource::slice(&self.cpu_foods));
+        ctx.apply_pipeline(&pipe);
+        ctx.apply_bindings(&Bindings { vertex_buffers: vec![self.quad_vb, self.food_vb], index_buffer: self.quad_ib, images: vec![] });
+        ctx.apply_uniforms(u); ctx.draw(0, 6, n as i32);
+    }
+    fn draw_cells(&mut self, ctx: &mut dyn RenderingBackend, pipe: Pipeline, u: UniformsSource<'_>) {
+        let n = self.cpu_cells.len(); if n == 0 { return; }
+        if n > self.cell_cap { let nc = n.next_power_of_two(); ctx.delete_buffer(self.cell_vb); self.cell_vb = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::empty::<CellInst>(nc)); self.cell_cap = nc; }
+        ctx.buffer_update(self.cell_vb, BufferSource::slice(&self.cpu_cells));
+        ctx.apply_pipeline(&pipe);
+        ctx.apply_bindings(&Bindings { vertex_buffers: vec![self.quad_vb, self.cell_vb], index_buffer: self.quad_ib, images: vec![] });
+        ctx.apply_uniforms(u); ctx.draw(0, 6, n as i32);
+    }
+}
+
 pub struct Renderer {
     white_tex: Texture2D,
     dish_material: Material,
@@ -1375,6 +1502,7 @@ pub struct Renderer {
     shadow_rt_size: (u32, u32),
     simple_cell_material: Material,
     visual_settings: VisualSettings,
+    instancer: GpuInstancer,
 }
 
 impl Renderer {
@@ -1571,6 +1699,7 @@ impl Renderer {
             shadow_rt_size: (0, 0),
             simple_cell_material,
             visual_settings: VisualSettings::default(),
+            instancer: GpuInstancer::new(unsafe { macroquad::window::get_internal_gl().quad_context }),
         }
     }
 
@@ -2028,74 +2157,36 @@ impl Renderer {
             let food_stride = food_lod_stride.max(cap_stride);
             let mut drawn_food = 0usize;
 
-            match vs.food_detail {
-                FoodDetail::Minimal => {
-                    for food in world.foods.iter().step_by(food_stride) {
-                        let fx = food.x;
-                        let fy = food.y;
-                        if fx + food_pad < view_min.x
-                            || fx - food_pad > view_max.x
-                            || fy + food_pad < view_min.y
-                            || fy - food_pad > view_max.y
-                        {
-                            continue;
-                        }
-                        let r = (0.0055_f32
-                            * (food.mass / FOOD_DROP_MASS as f32).max(0.02).sqrt().clamp(0.35, 1.8))
-                            .max(min_draw_r * 0.9);
-                        let coat = (food.coating + food.toxicity).clamp(0.0, 1.0);
-                        let col = if coat > 0.01 {
-                            Color::new(0.80 + 0.20 * coat, 0.40 * (1.0 - coat), 0.20 * (1.0 - coat), 0.55)
-                        } else {
-                            Color::new(0.60, 0.40, 0.20, 0.55)
-                        };
-                        draw_rectangle(fx - r, fy - r, r * 2.0, r * 2.0, col);
-                        drawn_food += 1;
-                        if drawn_food >= food_cap {
-                            break;
-                        }
-                    }
+            if let Some(cam) = active_cam {
+                let mvp = cam.matrix();
+                self.instancer.cpu_foods.clear();
+                let is_min = vs.food_detail == FoodDetail::Minimal;
+                let (k_r, m_lo, m_hi, r_mul, base_a) = if is_min { (0.0055_f32, 0.35_f32, 1.8_f32, 0.9_f32, 0.55_f32) } else { (0.007_f32, 0.25_f32, 2.2_f32, 1.0_f32, 0.40_f32) };
+                let inv_drop = 1.0 / (FOOD_DROP_MASS as f32);
+                for food in world.foods.iter().step_by(food_stride) {
+                    let (fx, fy) = (food.x, food.y);
+                    if fx + food_pad < view_min.x || fx - food_pad > view_max.x || fy + food_pad < view_min.y || fy - food_pad > view_max.y { continue; }
+                    let r = (k_r * (food.mass * inv_drop).max(0.02).sqrt().clamp(m_lo, m_hi)).max(min_draw_r * r_mul);
+                    let coat = (food.coating + food.toxicity).clamp(0.0, 1.0);
+                    let col = if coat > 0.01 { [0.80 + 0.20 * coat, 0.40 * (1.0 - coat), 0.20 * (1.0 - coat), base_a] } else { [0.60, 0.40, 0.20, base_a] };
+                    self.instancer.cpu_foods.push(FoodInst { xf: [fx, fy, r * 2.0, 0.0], col });
+                    drawn_food += 1; if drawn_food >= food_cap { break; }
                 }
-                FoodDetail::Smooth => {
-                    let food_aa = (px_world / food_base_r).clamp(0.04, 0.38);
-                    gl_use_material(&self.food_material);
-                    self.food_material.set_uniform("u_food_aa", food_aa);
-                    for food in world.foods.iter().step_by(food_stride) {
-                        let fx = food.x;
-                        let fy = food.y;
-                        if fx + food_pad < view_min.x
-                            || fx - food_pad > view_max.x
-                            || fy + food_pad < view_min.y
-                            || fy - food_pad > view_max.y
-                        {
-                            continue;
-                        }
-                        let r = (0.007_f32
-                            * (food.mass / FOOD_DROP_MASS as f32).max(0.02).sqrt().clamp(0.25, 2.2))
-                            .max(min_draw_r);
-                        let coat = (food.coating + food.toxicity).clamp(0.0, 1.0);
-                        let col = if coat > 0.01 {
-                            Color::new(0.80 + 0.20 * coat, 0.40 * (1.0 - coat), 0.20 * (1.0 - coat), 0.40)
-                        } else {
-                            Color::new(0.60, 0.40, 0.20, 0.40)
-                        };
-                        draw_texture_ex(
-                            &self.white_tex,
-                            fx - r,
-                            fy - r,
-                            col,
-                            DrawTextureParams {
-                                dest_size: Some(vec2(r * 2.0, r * 2.0)),
-                                ..Default::default()
-                            },
-                        );
-                        drawn_food += 1;
-                        if drawn_food >= food_cap {
-                            break;
-                        }
-                    }
-                    gl_use_default_material();
+                if !self.instancer.cpu_foods.is_empty() {
+                    let mut gl = unsafe { macroquad::window::get_internal_gl() }; gl.flush();
+                    if is_min { let u = UMvp { mvp }; self.instancer.draw_foods(gl.quad_context, self.instancer.food_min, UniformsSource::table(&u)); }
+                    else { let u = UF1 { mvp, a: (px_world / food_base_r).clamp(0.04, 0.38) }; self.instancer.draw_foods(gl.quad_context, self.instancer.food_smooth, UniformsSource::table(&u)); }
                 }
+            } else {
+                let food_aa = (px_world / food_base_r).clamp(0.04, 0.38);
+                gl_use_material(&self.food_material); self.food_material.set_uniform("u_food_aa", food_aa);
+                for food in world.foods.iter().step_by(food_stride) {
+                    if food.x + food_pad < view_min.x || food.x - food_pad > view_max.x || food.y + food_pad < view_min.y || food.y - food_pad > view_max.y { continue; }
+                    let r = (0.007_f32 * (food.mass / FOOD_DROP_MASS as f32).max(0.02).sqrt().clamp(0.25, 2.2)).max(min_draw_r);
+                    draw_texture_ex(&self.white_tex, food.x - r, food.y - r, Color::new(0.60, 0.40, 0.20, 0.40), DrawTextureParams { dest_size: Some(vec2(r * 2.0, r * 2.0)), ..Default::default() });
+                    drawn_food += 1; if drawn_food >= food_cap { break; }
+                }
+                gl_use_default_material();
             }
         }
 
@@ -2213,18 +2304,27 @@ impl Renderer {
             CellDetail::High if is_ultra => (3.5, 8_000usize, 600usize),
             CellDetail::High => (5.5, 4_000usize, 300usize),
         };
+        let lod_dense_zoom_out = max_cell_px < 2.5 && visible_count >= 15_000;
+        let lod_dense_zoom_out = max_cell_px < 2.5 && visible_count >= 15_000;
         let show_tails_and_bridges =
-            vs.show_tails_and_bridges && max_cell_px >= tails_px_min && visible_count <= tails_vis_cap && cell_stride == 1;
+            vs.show_tails_and_bridges && !lod_dense_zoom_out && max_cell_px >= tails_px_min && visible_count <= tails_vis_cap && cell_stride == 1;
         let show_overlays =
-            !is_simple && max_cell_px >= ov_px_min && visible_count <= ov_vis_cap && cell_stride == 1;
+            !is_simple && !lod_dense_zoom_out && max_cell_px >= ov_px_min && visible_count <= ov_vis_cap && cell_stride == 1;
 
+        let mvp_opt = active_cam.map(|c| c.matrix());
         match highlighted_species {
             None => {
-                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::All, 1.0);
+                if let Some(mvp) = mvp_opt { self.render_cell_layers_instanced(world, mvp, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, HighlightPass::All, 1.0); }
+                else { self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::All, 1.0); }
             }
             Some(targets) => {
-                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::DimmedExcept(targets), 0.20);
-                self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::OnlyMatching(targets), 1.0);
+                if let Some(mvp) = mvp_opt {
+                    self.render_cell_layers_instanced(world, mvp, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, HighlightPass::DimmedExcept(targets), 0.20);
+                    self.render_cell_layers_instanced(world, mvp, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, HighlightPass::OnlyMatching(targets), 1.0);
+                } else {
+                    self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::DimmedExcept(targets), 0.20);
+                    self.render_cell_layers(world, show_tails_and_bridges, show_overlays, max_cell_px, px_world, u_time, is_simple, live_cap, HighlightPass::OnlyMatching(targets), 1.0);
+                }
             }
         }
 
@@ -2395,6 +2495,123 @@ impl Renderer {
         }
 
         visible_count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_cell_layers_instanced(&mut self, world: &World, mvp: Mat4, show_tails: bool, show_ov: bool, max_cell_px: f32, px_world: f32, u_time: f32, simple: bool, pass: HighlightPass, dim: f32) {
+        let mut gl = unsafe { macroquad::window::get_internal_gl() }; gl.flush();
+        let ctx = &mut *gl.quad_context;
+        let lod_zoom_out = max_cell_px < 2.5 && self.visible_all.len() >= 15_000;
+        let px_per_world = 1.0 / px_world.max(1e-5);
+        let tail_ok = show_tails && !lod_zoom_out && (FLAGELLUM_LENGTH as f32) * px_per_world >= 1.5;
+        let ov_ok = show_ov && !lod_zoom_out;
+        let use_simple = simple || lod_zoom_out;
+        let inst = &mut self.instancer;
+        if tail_ok && !self.visible_flagello.is_empty() {
+            inst.cpu_cells.clear();
+            for &idx in &self.visible_flagello {
+                let c = &world.cells[idx]; if !pass.matches_cell(c) { continue; }
+                let (r, a) = (c.radius as f32, c.angle as f32); let (qw, qh) = (4.0 * r, 2.4 * r);
+                let pn = ((c.tail_phase as f64 * TAIL_PHASE_TO_RAD).rem_euclid(TAU as f64) / TAU as f64) as f32;
+                inst.cpu_cells.push(CellInst { xf: [c.x as f32 - a.cos() * (0.5 * qw), c.y as f32 - a.sin() * (0.5 * qw), qw, qh], col: [c.color[0], c.color[1], c.color[2], pn], aux: [0.0, 0.0, a + PI, 0.0] });
+            }
+            let u = UF2 { mvp, a: (1.25 / max_cell_px).clamp(0.03, 0.25), b: dim };
+            inst.draw_cells(ctx, inst.tail, UniformsSource::table(&u));
+        }
+        if ov_ok {
+            let ov_u = UF2 { mvp, a: px_world, b: dim };
+            for (list, pipe, extra, is_cilio) in [
+                (&self.visible_devor, inst.ov_devor, DEVOR_EXTRA, false), (&self.visible_glue, inst.ov_glue, GLUE_EXTRA, false),
+                (&self.visible_viro, inst.ov_viro, VIRO_EXTRA, false), (&self.visible_nitro, inst.ov_nitro, NITRO_EXTRA, false),
+                (&self.visible_stereo, inst.ov_stereo, STEREO_EXTRA, false), (&self.visible_sense, inst.ov_sense, SENSE_EXTRA, false),
+                (&self.visible_cilio, inst.ov_cilio, CILIO_EXTRA, true),
+            ] {
+                if list.is_empty() || extra * px_per_world < 1.5 { continue; }
+                inst.cpu_cells.clear();
+                for &idx in list {
+                    let c = &world.cells[idx]; if !pass.matches_cell(c) { continue; }
+                    let sz = (c.radius as f32 + extra) * 2.0;
+                    let rn = ((c.radius - MIN_R) / (MAX_R - MIN_R)).clamp(0.0, 1.0) as f32;
+                    let (ax, ay) = if is_cilio {
+                        let pl = (c.tail_phase as f64 * TAIL_PHASE_TO_RAD).rem_euclid(std::f64::consts::TAU) as f32;
+                        let pr = (c.cilia_phase_r as f64 * TAIL_PHASE_TO_RAD).rem_euclid(std::f64::consts::TAU) as f32;
+                        if c.mirror { (pr, pl) } else { (pl, pr) }
+                    } else { (0.0, 0.0) };
+                    inst.cpu_cells.push(CellInst { xf: [c.x as f32, c.y as f32, sz, sz], col: [c.color[0], c.color[1], c.color[2], rn], aux: [ax, ay, c.angle as f32, 0.0] });
+                }
+                inst.draw_cells(ctx, pipe, UniformsSource::table(&ov_u));
+            }
+        }
+        let cells_ref: &[Cell] = &world.cells;
+        if use_simple {
+            if matches!(pass, HighlightPass::All) && self.visible_all.len() >= 4_096 {
+                inst.cpu_cells.resize(self.visible_all.len(), CellInst::default());
+                inst.cpu_cells.par_chunks_mut(1024).zip(self.visible_all.par_chunks(1024)).for_each(|(dst, src)| {
+                    for (out_i, &idx) in dst.iter_mut().zip(src.iter()) {
+                        let c = &cells_ref[idx];
+                        let sz = (c.radius as f32).max(px_world * 0.65) * 2.0;
+                        *out_i = CellInst { xf: [c.x as f32, c.y as f32, sz, sz], col: [(c.color[0] + c.d_dna_damage * 0.1).clamp(0.0, 1.0), (c.color[1] + c.injury).clamp(0.0, 1.0), c.color[2].clamp(0.0, 1.0), 1.0], aux: [0.0; 4] };
+                    }
+                });
+            } else {
+                inst.cpu_cells.clear();
+                for &idx in &self.visible_all {
+                    let c = &cells_ref[idx]; if !pass.matches_cell(c) { continue; }
+                    let sz = (c.radius as f32).max(px_world * 0.65) * 2.0;
+                    inst.cpu_cells.push(CellInst { xf: [c.x as f32, c.y as f32, sz, sz], col: [(c.color[0] + c.d_dna_damage * 0.1).clamp(0.0, 1.0), (c.color[1] + c.injury).clamp(0.0, 1.0), c.color[2].clamp(0.0, 1.0), 1.0], aux: [0.0; 4] });
+                }
+            }
+            let u = UF1 { mvp, a: dim }; inst.draw_cells(ctx, inst.simple_cell, UniformsSource::table(&u));
+        } else {
+            for (list, kind, lip, aux_m) in [
+                (&self.visible_phago_like, 0.0, false, CellAuxMode::Fixed([0.0, 0.0])), (&self.visible_flagello, 1.0, false, CellAuxMode::Fixed([0.0, 0.0])),
+                (&self.visible_photo, 2.0, false, CellAuxMode::Fixed([0.0, 0.0])), (&self.visible_keratino, 3.0, false, CellAuxMode::Fixed([0.0, 0.0])),
+                (&self.visible_lipo, 4.0, true, CellAuxMode::Fixed([0.0, 0.0])), (&self.visible_buoy, 5.0, false, CellAuxMode::Fixed([0.0, 0.0])),
+                (&self.visible_viro, 6.0, false, CellAuxMode::Fixed([0.0, 0.0])), (&self.visible_neural, 7.0, false, CellAuxMode::Nerve),
+                (&self.visible_myo, 8.0, false, CellAuxMode::Muscle), (&self.visible_stem, 9.0, false, CellAuxMode::Stem),
+                (&self.visible_secro, 10.0, false, CellAuxMode::Secro), (&self.visible_gamete, 11.0, false, CellAuxMode::Fixed([0.0, 0.0])),
+            ] {
+                if list.is_empty() { continue; }
+                let mk_body = |c: &Cell| -> CellInst {
+                    let sz = (c.radius as f32).max(px_world * 0.65) * 2.0;
+                    let a = if lip { if c.mass > MAX_MASS { 0.5 + 0.5 * ((c.mass - MAX_MASS) / (MAX_MASS * 5.0)).clamp(0.0, 1.0) as f32 } else { 0.5 * ((c.radius - MIN_R) / (MAX_R - MIN_R)).clamp(0.0, 1.0) as f32 } } else { ((c.radius - MIN_R) / (MAX_R - MIN_R)).clamp(0.0, 1.0) as f32 };
+                    let (ax, ay) = match aux_m {
+                        CellAuxMode::Nerve => (c.signals[0] as f32, c.signals[1] as f32),
+                        CellAuxMode::Muscle => (-c.myo_contract, c.myo_bend),
+                        CellAuxMode::Stem => { let m = &c.genome.modes[c.mode_idx.min(MAX_MODES - 1)]; let inp = c.signal_inputs(); let f1 = (m.eval_stem_signal1(&inp) + 0.5).max(0.0) as f32; let f2 = (m.eval_stem_signal2(&inp) + 0.5).max(0.0) as f32; ((f1 / (1.0 + f2 * f2)) * PI, (f2 / (f1 * f1 + 1.0)) * PI) }
+                        CellAuxMode::Secro => (c.tail_phase, 0.0), CellAuxMode::Fixed(v) => (v[0], v[1]),
+                    };
+                    CellInst { xf: [c.x as f32, c.y as f32, sz, sz], col: [(c.color[0] + c.d_dna_damage * 0.1).clamp(0.0, 1.0), (c.color[1] + c.injury).clamp(0.0, 1.0), c.color[2].clamp(0.0, 1.0), a], aux: [ax, ay, c.angle as f32, 0.0] }
+                };
+                if matches!(pass, HighlightPass::All) && list.len() >= 4_096 {
+                    inst.cpu_cells.resize(list.len(), CellInst::default());
+                    inst.cpu_cells.par_chunks_mut(1024).zip(list.par_chunks(1024)).for_each(|(dst, src)| {
+                        for (out_i, &idx) in dst.iter_mut().zip(src.iter()) { *out_i = mk_body(&cells_ref[idx]); }
+                    });
+                } else {
+                    inst.cpu_cells.clear();
+                    for &idx in list { let c = &cells_ref[idx]; if pass.matches_cell(c) { inst.cpu_cells.push(mk_body(c)); } }
+                }
+                let u = UF4 { mvp, a: px_world, b: kind, c: u_time, d: dim };
+                inst.draw_cells(ctx, inst.cell_body, UniformsSource::table(&u));
+            }
+        }
+        if tail_ok && !self.visible_all.is_empty() {
+            inst.cpu_cells.clear(); let min_w = (MIN_R as f32) * 1.15;
+            for &i in &self.visible_all {
+                let a = &world.cells[i]; let (ax, ay, ra) = (a.x as f32, a.y as f32, a.radius as f32);
+                for b_idx in 0..a.bond_count {
+                    let j = a.bonds[b_idx].partner; if i >= j || j >= world.cells.len() { continue; }
+                    let b = &world.cells[j]; if !pass.matches_bridge(a, b) { continue; }
+                    let (dx, dy, rb) = (b.x as f32 - ax, b.y as f32 - ay, b.radius as f32);
+                    let dist = (dx * dx + dy * dy).sqrt(); if dist < 1e-5 { continue; }
+                    let sd = (dist + ra - rb) * 0.5; let span = ((dist - (ra + rb)).max(0.0) + ra.min(rb) * 0.78).max(0.010);
+                    let hb = (ra.min(rb) * 1.10).max(min_w * 0.70);
+                    inst.cpu_cells.push(CellInst { xf: [ax + (dx / dist) * sd, ay + (dy / dist) * sd, span, hb], col: [0.5 * (a.color[0] + b.color[0]), 0.5 * (a.color[1] + b.color[1]), 0.5 * (a.color[2] + b.color[2]), 1.0], aux: [0.0, 0.0, dy.atan2(dx), 0.0] });
+                }
+            }
+            let u = UF1 { mvp, a: dim }; inst.draw_cells(ctx, inst.adhesin, UniformsSource::table(&u));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

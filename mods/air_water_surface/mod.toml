@@ -31,48 +31,48 @@ max = 2.0
 [params.water_light_falloff]
 label = "Depth Light Falloff"
 value = 1.400
-default = 1.400
+default = 4.5
 min = 0.0
-max = 4.0
+max = 10.0
 
 [params.water_density]
 label = "Water Density"
-value = -0.150
-default = -0.150
+value = -0.080
+default = 0.15
 min = -1.0
 max = 1.0
 
 [params.air_density]
 label = "Air Density"
 value = 0.000
-default = 0.000
+default = 0.0
 min = -1.0
 max = 1.0
 
 [params.air_viscosity]
 label = "Air Drag / Viscosity"
-value = 0.100
-default = 0.100
+value = 0.040
+default = 0.0
 min = 0.0
 max = 1.0
 
 [params.air_gravity_mult]
 label = "Air Gravity Multiplier"
-value = 1.000
-default = 1.000
+value = 7.500
+default = 2.5
 min = -3.0
-max = 3.0
+max = 10.0
 
 [params.food_spawn_zone]
 label = "Food Spawn Zone (0=All, 1=Water, 2=Air)"
-value = 0.000
+value = 2.000
 default = 0.000
 min = 0.0
 max = 2.0
 
 [params.food_gravity_mult]
 label = "Food Gravity"
-value = -0.400
+value = 0.000
 default = -0.400
 min = -2.0
 max = 2.0

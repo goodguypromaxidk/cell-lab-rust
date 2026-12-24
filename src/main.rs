@@ -4,6 +4,7 @@ mod challenges_data;
 pub mod cell_lab_io;
 mod constants;
 mod genome;
+mod gpu_compute;
 mod mods;
 mod physics;
 mod renderer;
@@ -37,8 +38,10 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     let mut world = World::new();
+    world.init_gpu_compute();
     let mut renderer = Renderer::new();
     let mut ui = UiEngine::new();
+    if !world.set_compute_mode(ui.settings.compute_mode) { ui.settings.compute_mode = gpu_compute::ComputeMode::Cpu; }
     let mut audio = AudioEngine::new(&ui.mod_manager);
 
     // Auto-load any saved .genome files from saves/genomes/ into the Gene Bank
@@ -535,7 +538,8 @@ async fn main() {
             } else {
                 SPIRAL_CAP_DT.max(0.016)
             };
-            let step_budget = 0.012f64;
+            let frame_budget = 0.016f64;
+            let step_budget = (frame_budget - render_elapsed).clamp(0.002, 0.012);
 
             if !ui.mod_manager.has_active_code_mods() {
                 world.active_zone_physics = None;
@@ -568,39 +572,30 @@ async fn main() {
                 } else {
                     step_start.elapsed().as_secs_f64()
                 };
-                if substeps > 0 && elapsed >= step_budget {
+                if substeps > 0 && (elapsed >= step_budget || frame_start.elapsed().as_secs_f64() >= frame_budget) {
                     accumulator = 0.0;
                     break;
                 }
                 let remaining = step_budget - elapsed;
-                let live_step = if substeps == 0 {
-                    avg_step_secs
-                } else {
-                    (elapsed / substeps as f64).max(1e-6)
-                };
+                let live_step = if substeps == 0 { avg_step_secs } else { (elapsed / substeps as f64).max(1e-6) };
                 if substeps > 0 && remaining < live_step * 0.5 {
                     accumulator = 0.0;
                     break;
                 }
 
-                // Single-step budget checks whenever dish is dense or radiation is high
                 let chunk = if substeps == 0 || world.cells.len() > 1500 || world.config.radiation > 0.05 {
                     1
                 } else {
                     let affordable = (remaining / live_step).floor() as usize;
                     let max_for_time = (0.004 / live_step).floor() as usize;
                     let needed = (accumulator / FIXED_DT).floor() as usize;
-                    affordable
-                        .min(max_for_time)
-                        .min(max_substeps - substeps)
-                        .min(needed)
-                        .clamp(1, 16)
+                    affordable.min(max_for_time).min(max_substeps - substeps).min(needed).clamp(1, 16)
                 };
 
                 let mut time_exceeded = false;
                 if !per_substep_lua {
                     for _ in 0..chunk {
-                        if substeps > 0 && step_start.elapsed().as_secs_f64() >= step_budget {
+                        if substeps > 0 && (step_start.elapsed().as_secs_f64() >= step_budget || frame_start.elapsed().as_secs_f64() >= frame_budget) {
                             time_exceeded = true;
                             break;
                         }
@@ -610,7 +605,7 @@ async fn main() {
                     }
                 } else {
                     for _ in 0..chunk {
-                        if substeps > 0 && step_start.elapsed().as_secs_f64() >= step_budget {
+                        if substeps > 0 && (step_start.elapsed().as_secs_f64() >= step_budget || frame_start.elapsed().as_secs_f64() >= frame_budget) {
                             time_exceeded = true;
                             break;
                         }
@@ -671,6 +666,7 @@ async fn main() {
             }
         }
 
+        world.sync_from_gpu();
         world.split_occurred_since_poll = false;
         if ui.selected_cell.map_or(false, |id| world.cell_index_by_id(id).is_none()) {
             ui.selected_cell = None;

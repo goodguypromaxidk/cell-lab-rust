@@ -10,7 +10,14 @@ use crate::genome::{
     builtin_presets, CellType, Genome, Mode, SignalOutput, SignalParam, NUM_CELL_TYPES,
 };
 use crate::mods::{CellZonePhysics, LuaCellSnapshot, LuaConfigSnapshot, ModStepEffects, ModWorldContext};
-use crate::physics::{step_physics_with_zone, PhysicsScratch};
+use crate::gpu_compute::{ComputeMode, GpuComputeEngine, GpuFoodOut, GpuForceOut};
+use crate::physics::{eval_adhesin_only, step_physics_hybrid_nobonds, step_physics_with_zone, HotCellCache, PhysicsScratch, HOT_FLAG_DEAD, HOT_FLAG_LIPASE_SEC, HOT_FLAG_PHAGO_HUNGRY, ZONE_SHADE_K};
+
+#[derive(Clone, Copy, Default)]
+struct StepCellFlags { has_food_sensors: bool, has_photocyte: bool, has_contact_or_sensor: bool }
+
+#[derive(Clone, Copy, Debug)]
+struct HybridPending { dt: f64, static_food_gpu: bool, has_food_sensors: bool, built_grid: bool, zone_physics: Option<CellZonePhysics> }
 use crate::spatial_grid::SpatialHashGrid;
 
 pub const MAX_MUTATION_EVENTS: usize = 120;
@@ -257,10 +264,12 @@ fn cell_has_active_signals(c: &Cell) -> bool {
 fn eval_single_food(
     f: &mut Food,
     cells_ref: &[Cell],
+    hot: &HotCellCache,
     n_cells: usize,
     grid: &SpatialHashGrid,
     decay: f32,
     mobile: bool,
+    has_food_grav: bool,
     viscosity: f64,
     gravity: f64,
     zone_phys: Option<CellZonePhysics>,
@@ -270,13 +279,16 @@ fn eval_single_food(
     dt: f64,
     dt_f32: f32,
 ) -> i32 {
-    f.mass -= decay;
-    if f.mass <= 0.0 {
+    if decay > 0.0 {
+        f.mass -= decay;
+    }
+    if f.mass <= 0.0 || !f.x.is_finite() || !f.y.is_finite() || !f.mass.is_finite() {
+        f.mass = 0.0;
         return -1;
     }
 
-    let mut vx = f.vx;
-    let mut vy = f.vy;
+    let mut vx = if f.vx.is_finite() { f.vx } else { 0.0 };
+    let mut vy = if f.vy.is_finite() { f.vy } else { 0.0 };
     let fx = f.x as f64;
     let fy = f.y as f64;
     let mut found = -1i32;
@@ -285,13 +297,21 @@ fn eval_single_food(
         if ci >= n_cells {
             return false;
         }
-        let cell = &cells_ref[ci];
-        if cell.dead {
+        let fl = hot.flags[ci];
+        if (fl & HOT_FLAG_DEAD) != 0 {
             return false;
         }
-        let is_lipase_sec = cell.cell_type == CellType::Secrocyte
-            && cell.nitrate >= 0.2
-            && cell.genome.modes[cell.mode_idx.min(MAX_MODES - 1)].secretion_type == 2;
+        if !mobile && (fl & (HOT_FLAG_PHAGO_HUNGRY | HOT_FLAG_LIPASE_SEC)) == 0 {
+            return false;
+        }
+        let reach_est = (hot.radius[ci] as f64) + 0.007 + 1e-5;
+        let dx_est = hot.x[ci] - fx;
+        let dy_est = hot.y[ci] - fy;
+        if dx_est * dx_est + dy_est * dy_est >= reach_est * reach_est {
+            return false;
+        }
+        let cell = &cells_ref[ci];
+        let is_lipase_sec = (fl & HOT_FLAG_LIPASE_SEC) != 0;
         let reach = cell.radius + 0.007;
         let dx = cell.x - fx;
         let dy = cell.y - fy;
@@ -348,7 +368,6 @@ fn eval_single_food(
         false
     });
 
-    let has_food_grav = zone_phys.map_or(false, |z| z.food_gravity_mult.abs() > 1e-4 && gravity.abs() > 1e-6);
     if mobile || has_food_grav {
         let y_up = -fy;
         let eff_visc = if let Some(zp) = zone_phys {
@@ -1205,6 +1224,13 @@ pub struct World {
     pub pending_divide_events: Vec<LuaCellSnapshot>,
     pub pending_die_events: Vec<LuaCellSnapshot>,
     pub split_occurred_since_poll: bool,
+    pub compute_mode: ComputeMode,
+    pub gpu_compute: Option<GpuComputeEngine>,
+    pub gpu_adapter_name: String,
+    hybrid_force_out: Vec<GpuForceOut>,
+    hybrid_food_out: Vec<GpuFoodOut>,
+    hybrid_pending: Option<HybridPending>,
+    static_food_decay_tick: u8,
 }
 
 impl World {
@@ -1256,6 +1282,13 @@ impl World {
             pending_divide_events: Vec::new(),
             pending_die_events: Vec::new(),
             split_occurred_since_poll: false,
+            compute_mode: ComputeMode::Cpu,
+            gpu_compute: None,
+            gpu_adapter_name: "CPU Fallback".to_string(),
+            hybrid_force_out: Vec::new(),
+            hybrid_food_out: Vec::new(),
+            hybrid_pending: None,
+            static_food_decay_tick: 0,
         }
     }
 
@@ -1300,6 +1333,7 @@ impl World {
     }
 
     pub fn apply_mod_effects(&mut self, fx: &ModStepEffects) {
+        /*sync_apply_mod_effects*/ self.sync_from_gpu();
         if let Some(ref patch) = fx.config_patch {
             if let Some(v) = patch.gravity { self.config.gravity = v; }
             if let Some(v) = patch.density { self.config.density = v; }
@@ -1554,6 +1588,7 @@ impl World {
     }
 
     pub fn reset_plate(&mut self, config: SubstrateConfig, seed_food_count: usize, seed_starter: bool) {
+        /*clr_reset_plate*/ self.reset_gpu_state();
         self.config = config;
         self.cells.clear();
         self.foods.clear();
@@ -1603,6 +1638,7 @@ impl World {
     }
 
     pub fn clear(&mut self) {
+        /*clr_clear*/ self.reset_gpu_state();
         self.cells.clear();
         self.foods.clear();
         self.mutation_events.clear();
@@ -1619,6 +1655,7 @@ impl World {
     }
 
     pub fn drop_food(&mut self, x: f64, y: f64, mass: f64) {
+        /*sync_drop_food*/ self.sync_from_gpu();
         let dr = self.config.dish_radius;
         if self.foods.len() < self.config.max_foods && (x * x + y * y) < dr * dr {
             let jx = x + self.rng.next_gaussian() * 0.008;
@@ -1641,6 +1678,7 @@ impl World {
     }
 
     pub fn spawn_genome_cell(&mut self, x: f64, y: f64, angle: f64, genome: Arc<Genome>, mass: f64) -> bool {
+        /*sync_spawn_genome_cell*/ self.sync_from_gpu();
         let dr = self.config.dish_radius;
         if self.cells.len() >= self.config.max_cells || (x * x + y * y) >= dr * dr {
             return false;
@@ -1665,6 +1703,7 @@ impl World {
 
     /// Boosts mass and nitrate of the nearest cell within radius (Cell boost tool).
     pub fn boost_near(&mut self, x: f64, y: f64, radius: f64, mass_boost: f64) -> bool {
+        /*sync_boost_near*/ self.sync_from_gpu();
         let r2 = radius * radius;
         let mut boosted = false;
         for cell in &mut self.cells {
@@ -1685,6 +1724,7 @@ impl World {
 
     /// Immediately removes a cell by index (safe even when simulation is paused/frozen).
     pub fn remove_cell(&mut self, idx: usize) {
+        /*sync_remove_cell*/ self.sync_from_gpu();
         if idx >= self.cells.len() {
             return;
         }
@@ -1794,8 +1834,174 @@ impl World {
         }
     }
 
-    /// Exact Cell Lab simulation step (CellWorld.b() + CellWorld.a()).
+    pub fn init_gpu_compute(&mut self) {
+        if self.gpu_compute.is_some() { return; }
+        match GpuComputeEngine::try_new() {
+            Ok(engine) => {
+                self.gpu_adapter_name = engine.adapter_name().to_string();
+                eprintln!("GPU Compute: initialized '{}'", self.gpu_adapter_name);
+                self.gpu_compute = Some(engine);
+            }
+            Err(reason) => {
+                eprintln!("GPU Compute: unavailable ({}); falling back to ComputeMode::Cpu.", reason);
+                self.gpu_adapter_name = "CPU Fallback".to_string();
+                self.compute_mode = ComputeMode::Cpu;
+                self.gpu_compute = None;
+            }
+        }
+    }
+    pub fn has_gpu_compute(&self) -> bool { self.gpu_compute.as_ref().map_or(false, |g| !g.is_faulted()) }
+    pub fn gpu_adapter_label(&self) -> &str { if self.has_gpu_compute() { &self.gpu_adapter_name } else { "CPU Fallback" } }
+    pub fn reset_gpu_state(&mut self) {
+        self.hybrid_pending = None;
+        if let Some(ref mut g) = self.gpu_compute {
+            g.abort_pending();
+        }
+        self.hybrid_force_out.clear();
+        self.hybrid_food_out.clear();
+    }
+    pub fn set_compute_mode(&mut self, mode: ComputeMode) -> bool {
+        self.reset_gpu_state();
+        if mode != ComputeMode::Cpu && !self.has_gpu_compute() { self.compute_mode = ComputeMode::Cpu; return false; }
+        self.compute_mode = mode; true
+    }
+    pub fn sync_from_gpu(&mut self) {
+        let Some(p) = self.hybrid_pending.take() else { return; };
+        let (dt, zp) = (p.dt, p.zone_physics);
+        let collect_err = self.gpu_compute.as_mut().and_then(|g| g.collect_hybrid(&mut self.hybrid_force_out, &mut self.hybrid_food_out).err());
+        if let Some(e) = collect_err {
+            eprintln!("GPU Compute collect failed ({}); falling back to CPU.", e);
+            self.gpu_compute = None; self.gpu_adapter_name = "CPU Fallback".to_string(); self.compute_mode = ComputeMode::Cpu;
+            if !p.built_grid { let cr = &self.cells; self.cell_grid.clear_and_insert(cr.len(), |i| (cr[i].x, cr[i].y)); }
+            self.scratch.hot.pack(&self.cells);
+            if p.static_food_gpu { self.step_food_and_eating(dt); }
+            if p.has_food_sensors { let fr = &self.foods; self.food_grid.clear_and_insert(fr.len(), |i| (fr[i].x as f64, fr[i].y as f64)); }
+            step_physics_hybrid_nobonds(&mut self.cells, &self.foods, &self.cell_grid, &self.food_grid, dt, &self.config, self.time, &mut self.scratch, zp, &[]);
+        } else {
+            if p.static_food_gpu {
+                if self.hybrid_food_out.len() == self.foods.len() {
+                    for (fi, fo) in self.hybrid_food_out.iter().enumerate() {
+                        let f = &mut self.foods[fi]; f.mass = fo.new_mass; f.coating = fo.coating; f.toxicity = fo.toxicity;
+                        if fo.new_mass > 0.0 && fo.eater_idx >= 0 && (fo.eater_idx as usize) < self.cells.len() { self.cells[fo.eater_idx as usize].eat_food(f, dt); }
+                    }
+                    self.compact_dead_foods();
+                } else {
+                    if !p.built_grid { let cr = &self.cells; self.cell_grid.clear_and_insert(cr.len(), |i| (cr[i].x, cr[i].y)); }
+                    self.scratch.hot.pack(&self.cells);
+                    self.step_food_and_eating(dt);
+                }
+            }
+            let forces_ok = self.hybrid_force_out.len() == self.cells.len();
+            let need_cpu = !forces_ok || self.hybrid_force_out.iter().any(|fo| fo.needs_cpu_contacts != 0);
+            if !p.built_grid && need_cpu { let cr = &self.cells; self.cell_grid.clear_and_insert(cr.len(), |i| (cr[i].x, cr[i].y)); }
+            if p.static_food_gpu && p.has_food_sensors { let fr = &self.foods; self.food_grid.clear_and_insert(fr.len(), |i| (fr[i].x as f64, fr[i].y as f64)); }
+            if need_cpu || p.has_food_sensors || (p.built_grid && zp.is_some() && self.config.light_amount > 1e-4) { self.scratch.hot.pack(&self.cells); }
+            let forces_slice: &[GpuForceOut] = if forces_ok { &self.hybrid_force_out } else { &[] };
+            step_physics_hybrid_nobonds(&mut self.cells, &self.foods, &self.cell_grid, &self.food_grid, dt, &self.config, self.time, &mut self.scratch, zp, forces_slice);
+        }
+        self.apply_environment_deltas(dt); self.step_adhesin_and_signals(dt); self.remove_dead_cells();
+    }
+    fn compact_dead_foods(&mut self) {
+        let mut i = 0usize;
+        while i < self.foods.len() { if self.foods[i].mass <= 0.0 { self.foods.swap_remove(i); } else { i += 1; } }
+    }
+    fn spawn_ambient_food(&mut self, dt: f64) {
+        let cfg = self.config; let food_mass = cfg.nutrient_size.max(0.01);
+        let lump = cfg.nutrient_lumpiness.max(0.0); let lump_sz = cfg.nutrient_lump_size.clamp(0.01, 0.20);
+        let coating = cfg.nutrient_coating.clamp(0.0, 1.0);
+        let lambda = (((cfg.nutrient_rate * cfg.dish_radius * cfg.dish_radius) / food_mass) / (1.0 + lump)) * dt;
+        let clusters = self.rng.next_poisson(lambda); let dr2 = cfg.dish_radius * cfg.dish_radius; let zp = self.active_zone_physics;
+        for _ in 0..clusters {
+            if self.foods.len() >= cfg.max_foods { break; }
+            let Some((cx, cy)) = self.random_point_in_dish_for_zone(cfg.dish_radius * 0.99, zp) else { continue; };
+            let cn = if lump > 0.0 { 1 + self.rng.next_poisson(lump) } else { 1 };
+            for _ in 0..cn {
+                if self.foods.len() >= cfg.max_foods { break; }
+                let (fx, fy) = if lump > 0.0 { (cx + self.rng.next_gaussian() * lump_sz, cy + self.rng.next_gaussian() * lump_sz) } else { (cx, cy) };
+                if fx * fx + fy * fy < dr2 && Self::zone_allows_food(fy, zp) {
+                    let mut f = Food::new_coated(fx, fy, food_mass, coating);
+                    if cfg.mobile_food { f.vx = (self.rng.next_signed() * 0.015) as f32; f.vy = (self.rng.next_signed() * 0.015) as f32; }
+                    self.foods.push(f);
+                }
+            }
+        }
+    }
     pub fn step(&mut self, _frame_dt: f64) {
+        match self.compute_mode {
+            ComputeMode::Cpu => self.step_cpu(),
+            ComputeMode::GpuAccelerated => {
+                // Below 45,000 combined entities, CPU L1/L2 cache + SoA advances Age fastest;
+                // at 45,000–100,000+, offload broadphase, repulsion, and static food to GPU.
+                if self.cells.len() + self.foods.len() < 20_000 {
+                    self.sync_from_gpu();
+                    if let Some(ref mut g) = self.gpu_compute {
+                        g.abort_pending();
+                    }
+                    self.step_cpu();
+                } else {
+                    self.step_hybrid(SIM_DT);
+                }
+            }
+        }
+    }
+    fn step_hybrid(&mut self, dt: f64) {
+        self.sync_from_gpu();
+        if !self.has_gpu_compute() { self.compute_mode = ComputeMode::Cpu; self.step_cpu(); return; }
+        if !self.config.dish_radius.is_finite() || self.config.dish_radius <= 0.0 { self.config.dish_radius = DISH_RADIUS; }
+        self.time += dt; self.step_climate_drift(dt);
+        if self.config.light_dir_change.abs() > 1e-6 { self.config.sun_angle = Cell::wrap_angle(self.config.sun_angle + self.config.light_dir_change * dt); }
+        self.spawn_ambient_food(dt); self.step_contamination();
+        let cfg = self.config;
+        let step_integrate = |c: &mut Cell| {
+            c.update_radius_and_vitality(dt);
+            if !cfg.cell_aging { c.age = c.age.min(0.55); } else if c.age > 240.0 { c.dead = true; }
+            c.x += c.vx * dt; c.y += c.vy * dt; c.angle = Cell::wrap_angle(c.angle + c.ang_vel * dt);
+            let d2 = c.x * c.x + c.y * c.y; let mr = (cfg.dish_radius - c.radius).max(0.0);
+            if !d2.is_finite() { c.dead = true; }
+            else if d2 > mr * mr {
+                if cfg.kill_at_edge { c.dead = true; c.mass = 0.0; }
+                else { let d = d2.sqrt().max(1e-6); let (nx, ny) = (c.x / d, c.y / d); c.x = nx * mr; c.y = ny * mr; let vn = c.vx * nx + c.vy * ny; if vn > 0.0 { c.vx -= 1.2 * vn * nx; c.vy -= 1.2 * vn * ny; } }
+            }
+        };
+        if self.cells.len() < PAR_THRESHOLD {
+            for c in &mut self.cells { step_integrate(c); }
+        } else {
+            self.cells.par_iter_mut().with_min_len(512).for_each(step_integrate);
+        }
+        self.remove_dead_cells();
+        let scan = self.step_division_and_metabolism_scan(dt);
+        self.remove_dead_cells();
+        let zp = self.active_zone_physics;
+        let hfg = zp.map_or(false, |z| z.food_gravity_mult.abs() > 1e-4 && self.config.gravity.abs() > 1e-6);
+        let static_food_gpu = !self.config.mobile_food && !hfg && !self.foods.is_empty();
+        if self.cells.is_empty() { self.scratch.hot.len = 0; self.step_food_and_eating(dt); return; }
+        let submit_err = self.gpu_compute.as_mut().and_then(|g| g.submit_hybrid(&self.cells, &self.foods, dt, static_food_gpu).err());
+        if let Some(e) = submit_err {
+            eprintln!("GPU Compute submit failed ({}); falling back to CPU.", e);
+            self.gpu_compute = None; self.gpu_adapter_name = "CPU Fallback".to_string(); self.compute_mode = ComputeMode::Cpu;
+            let cr = &self.cells; self.cell_grid.clear_and_insert(cr.len(), |i| (cr[i].x, cr[i].y));
+            self.scratch.hot.pack(&self.cells);
+            self.step_food_and_eating(dt);
+            if scan.has_food_sensors { let fr = &self.foods; self.food_grid.clear_and_insert(fr.len(), |i| (fr[i].x as f64, fr[i].y as f64)); }
+            step_physics_with_zone(&mut self.cells, &self.foods, &self.cell_grid, &self.food_grid, dt, &self.config, self.time, &mut self.scratch, zp);
+            self.apply_environment_deltas(dt); self.step_adhesin_and_signals(dt); self.remove_dead_cells(); return;
+        }
+        // Overlap CPU adhesin springs + selective grids + mobile food while GPU executes asynchronously;
+        // collect_hybrid finishes in sync_from_gpu() on the next substep or end-of-frame sync.
+        eval_adhesin_only(&mut self.cells, &mut self.scratch, dt);
+        let mut built_grid = false;
+        let need_zone_shade = zp.is_some() && self.config.light_amount > 1e-4 && scan.has_photocyte;
+        let need_pre_grid = !static_food_gpu || scan.has_food_sensors || need_zone_shade || scan.has_contact_or_sensor;
+        if need_pre_grid { let cr = &self.cells; self.cell_grid.clear_and_insert(cr.len(), |i| (cr[i].x, cr[i].y)); built_grid = true; }
+        if !static_food_gpu {
+            self.scratch.hot.pack(&self.cells);
+            self.step_food_and_eating(dt);
+            if scan.has_food_sensors { let fr = &self.foods; self.food_grid.clear_and_insert(fr.len(), |i| (fr[i].x as f64, fr[i].y as f64)); }
+        }
+        self.hybrid_pending = Some(HybridPending { dt, static_food_gpu, has_food_sensors: scan.has_food_sensors, built_grid, zone_physics: zp });
+    }
+    /// Exact Cell Lab simulation step (CellWorld.b() + CellWorld.a()).
+    fn step_cpu(&mut self) {
         let dt = SIM_DT;
         self.time += dt;
 
@@ -1848,7 +2054,7 @@ impl World {
         self.step_contamination();
 
         // 2. Integrate positions, relax radii, handle exact 240h aging and dish boundary.
-        for cell in &mut self.cells {
+        let step_integrate_cpu = |cell: &mut Cell| {
             cell.update_radius_and_vitality(dt);
             if !cfg.cell_aging {
                 cell.age = cell.age.min(0.55);
@@ -1883,6 +2089,11 @@ impl World {
                     }
                 }
             }
+        };
+        if self.cells.len() < PAR_THRESHOLD {
+            for cell in &mut self.cells { step_integrate_cpu(cell); }
+        } else {
+            self.cells.par_iter_mut().with_min_len(512).for_each(step_integrate_cpu);
         }
 
         // 3. Remove dead cells before division (edge-killed cells spawn zero food).
@@ -1897,6 +2108,7 @@ impl World {
         // 6. Populate cell spatial hash and run parallel food decay/coating/transport/eating.
         let cells_ref = &self.cells;
         self.cell_grid.clear_and_insert(cells_ref.len(), |i| (cells_ref[i].x, cells_ref[i].y));
+        self.scratch.hot.pack(&self.cells);
         self.step_food_and_eating(dt);
 
         // 6b. Only rebuild food spatial hash when living food-sensing Senseocyte/Stereocyte exist.
@@ -1929,20 +2141,21 @@ impl World {
         let boost = (z - 1.0).max(0.0);
         let (sun_sin, sun_cos) = cfg.sun_angle.sin_cos();
         let zone_phys = self.active_zone_physics;
+        let deltas = &self.scratch.deltas;
 
-        for cell in &mut self.cells {
+        for (i, cell) in self.cells.iter_mut().enumerate() {
             if cell.dead || cell.cell_type != CellType::Photocyte {
                 continue;
             }
-            let light = if let Some(zp) = zone_phys.filter(|z| z.surface_light.is_some() || z.water_light_falloff.is_some()) {
+            let mut light = if let Some(zp) = zone_phys.filter(|z| z.surface_light.is_some() || z.water_light_falloff.is_some()) {
                 let surf_light = zp.surface_light.unwrap_or(1.0).clamp(0.0, 2.0);
-                let falloff = zp.water_light_falloff.unwrap_or(0.0).clamp(0.0, 4.0);
+                let falloff = zp.water_light_falloff.unwrap_or(0.0).clamp(0.0, 12.0);
                 let y_up = -cell.y;
-                let depth = zp.surface_y - y_up;
-                let depth_factor = if depth <= 0.0 || falloff <= 0.0 {
+                let norm_depth = (zp.surface_y - y_up) / dish_r;
+                let depth_factor = if norm_depth <= 0.0 || falloff <= 0.0 {
                     surf_light
                 } else {
-                    surf_light * (-depth * falloff).exp()
+                    surf_light * (-norm_depth * falloff).exp()
                 };
                 cfg.light_amount * depth_factor
             } else {
@@ -1954,12 +2167,27 @@ impl World {
                 let base_l = ((py_proj * (1.0 - z_eff) + z_eff) / (ds * ds)).max(0.0);
                 base_l * (1.0 + 0.5 * boost) * cfg.light_amount
             };
+            if zone_phys.is_some() {
+                if let Some(d) = deltas.get(i) {
+                    if d.shade_depth > 0.0 {
+                        light *= (-(d.shade_depth as f64) * ZONE_SHADE_K).exp();
+                    }
+                }
+            }
             let gain = 400.0 * light * cell.radius * cell.radius * dt;
-            cell.mass = (cell.mass + gain).min(MAX_MASS);
+            if gain.is_finite() {
+                cell.mass = (cell.mass + gain).min(MAX_MASS);
+            }
         }
     }
 
     fn step_division_and_metabolism(&mut self, dt: f64) -> bool {
+        self.step_division_and_metabolism_inner(dt, true, dt).has_food_sensors
+    }
+    fn step_division_and_metabolism_scan(&mut self, dt: f64) -> StepCellFlags {
+        self.step_division_and_metabolism_inner(dt, true, dt)
+    }
+    fn step_division_and_metabolism_inner(&mut self, dt: f64, apply_metabolism: bool, post_dt: f64) -> StepCellFlags {
         let initial_len = self.cells.len();
         let max_cells = self.config.max_cells;
 
@@ -1969,11 +2197,16 @@ impl World {
         let smart_evo = self.smart_evolution;
         let track_muts = self.track_mutations;
         let mut_prob = (rad * 10.0).clamp(0.0, 1.0);
-        let tweaks = if rad <= 0.0045 { 1 } else { 3 };
+        let tweaks = if rad <= 0.0045 {
+            1
+        } else {
+            ((rad / 0.015).round() as usize).clamp(2, 6)
+        };
+        let mut mut_budget = 48usize;
 
         let mut i = 0usize;
 
-        while i < initial_len {
+        while i < initial_len && i < self.cells.len() {
             self.cells[i].try_differentiate_stemocyte();
 
             let can_split = {
@@ -2017,7 +2250,8 @@ impl World {
                         None
                     };
 
-                    if self.rng.next_f64() < mut_prob {
+                    if mut_budget > 0 && self.rng.next_f64() < mut_prob {
+                        mut_budget -= 1;
                         if smart_evo {
                             if let Some(ref base) = parent_snap {
                                 if let Some((new_g, summary)) = smart_mutate_genome(
@@ -2046,7 +2280,8 @@ impl World {
                         }
                     }
 
-                    if self.rng.next_f64() < mut_prob {
+                    if mut_budget > 0 && self.rng.next_f64() < mut_prob {
+                        mut_budget -= 1;
                         if smart_evo {
                             if let Some(ref base) = parent_snap {
                                 if let Some((new_g, summary)) = smart_mutate_genome(
@@ -2245,6 +2480,8 @@ impl World {
                             && (d_cos3 > 0.2 || (d_cos3 > -0.2 && (bi == i13 || bi == i9)))
                             && self.cells[child2_idx].bond_count < MAX_BONDS
                             && self.cells[partner].bond_count < MAX_BONDS
+                            && !self.cells[child2_idx].has_partner(partner)
+                            && !self.cells[partner].has_partner(child2_idx)
                         {
                             let a1 = Cell::wrap_angle((ob.angle1 + d6) - child2_angle_after);
                             let a2 = ob.angle2;
@@ -2275,6 +2512,8 @@ impl World {
                             && (d_cos3 < -0.2 || (d_cos3 < 0.2 && (bi == i12 || bi == i11)))
                             && self.cells[parent_idx].bond_count < MAX_BONDS
                             && self.cells[partner].bond_count < MAX_BONDS
+                            && !self.cells[parent_idx].has_partner(partner)
+                            && !self.cells[partner].has_partner(parent_idx)
                         {
                             let a1 = Cell::wrap_angle((ob.angle1 + d6) - parent_angle_after);
                             let a2 = ob.angle2;
@@ -2405,28 +2644,53 @@ impl World {
         let salinity = self.config.salinity;
         let nitrates = self.config.nitrates;
         let cells = &mut self.cells;
-        let mut has_food_sensors = false;
-
-        for cell in cells.iter_mut() {
+        let step_metab = |cell: &mut Cell, scan: &mut StepCellFlags| {
             if !cell.dead {
-                cell.step_metabolism_and_thrust(dt, salinity, nitrates);
-
-                if !cell.mass.is_finite() || cell.mass < MIN_MASS {
-                    cell.mass = cell.mass.max(0.0);
-                    cell.dead = true;
-                    continue;
+                if apply_metabolism {
+                    cell.step_metabolism_and_thrust(dt, salinity, nitrates);
+                    if !cell.mass.is_finite() || cell.mass < MIN_MASS { cell.mass = cell.mass.max(0.0); cell.dead = true; return; }
+                } else {
+                    let mode = &cell.genome.modes[cell.mode_idx.min(MAX_MODES - 1)];
+                    cell.cell_type = mode.cell_type;
+                    let ct = (8.0 * post_dt as f32).min(1.0); for ch in 0..3 { cell.color[ch] += (mode.color[ch] - cell.color[ch]) * ct; }
+                    let dmg_t = (0.05 * post_dt as f32).min(1.0); cell.d_dna_damage -= cell.d_dna_damage * dmg_t; cell.dna_damage += (cell.d_dna_damage.min(10.0) - cell.dna_damage) * dmg_t;
+                    if cell.cell_type == CellType::Nitrocyte { cell.nitrate = 1.0; } else if cell.nitrate < nitrates { cell.nitrate = (cell.nitrate + 1.2 * (nitrates - cell.nitrate) * post_dt).min(1.0); }
+                    cell.swim_force_cache = if cell.cell_type == CellType::Flagellocyte { mode.eval_swim_force(&cell.signal_inputs()) } else { mode.swim_force };
+                    if !cell.mass.is_finite() || cell.mass < MIN_MASS || cell.dna_damage > 1.0 || cell.injury > 1.0 { cell.mass = cell.mass.max(0.0); cell.dead = true; return; }
                 }
 
-                if !has_food_sensors && (cell.cell_type == CellType::Senseocyte || cell.cell_type == CellType::Stereocyte) {
-                    let m = &cell.genome.modes[cell.mode_idx.min(MAX_MODES - 1)];
-                    if (m.sense_type == 1 || m.sense_type == 2) && m.sense_amount.abs() >= 1e-4 {
-                        has_food_sensors = true;
+                if cell.cell_type == CellType::Photocyte {
+                    scan.has_photocyte = true;
+                } else if matches!(cell.cell_type, CellType::Senseocyte | CellType::Stereocyte | CellType::Devorocyte | CellType::Glueocyte | CellType::Virocyte | CellType::Secrocyte | CellType::Ciliocyte | CellType::Gamete) {
+                    scan.has_contact_or_sensor = true;
+                    if !scan.has_food_sensors && (cell.cell_type == CellType::Senseocyte || cell.cell_type == CellType::Stereocyte) {
+                        let m = &cell.genome.modes[cell.mode_idx.min(MAX_MODES - 1)];
+                        if (m.sense_type == 1 || m.sense_type == 2) && m.sense_amount.abs() >= 1e-4 {
+                            scan.has_food_sensors = true;
+                        }
                     }
                 }
             }
-        }
+        };
 
-        has_food_sensors
+        if cells.len() < PAR_THRESHOLD {
+            let mut scan = StepCellFlags::default();
+            for cell in cells.iter_mut() { step_metab(cell, &mut scan); }
+            scan
+        } else {
+            cells
+                .par_chunks_mut(512)
+                .map(|chunk| {
+                    let mut local = StepCellFlags::default();
+                    for cell in chunk { step_metab(cell, &mut local); }
+                    local
+                })
+                .reduce(StepCellFlags::default, |a, b| StepCellFlags {
+                    has_food_sensors: a.has_food_sensors || b.has_food_sensors,
+                    has_photocyte: a.has_photocyte || b.has_photocyte,
+                    has_contact_or_sensor: a.has_contact_or_sensor || b.has_contact_or_sensor,
+                })
+        }
     }
 
     /// Food decay, Lipase coating stripping, Ciliocyte conveyor drift, and eating lookup
@@ -2441,11 +2705,29 @@ impl World {
         }
 
         let n_cells = self.cells.len();
-        let decay = (FOOD_DECAY_RATE * dt) as f32;
+        if self.scratch.hot.len != n_cells {
+            self.scratch.hot.pack(&self.cells);
+        }
         let mobile = self.config.mobile_food;
         let viscosity = self.config.viscosity;
         let gravity = self.config.gravity;
         let zone_phys = self.active_zone_physics;
+        let has_food_grav = zone_phys.map_or(false, |z| z.food_gravity_mult.abs() > 1e-4 && gravity.abs() > 1e-6);
+        let static_food = !mobile && !has_food_grav;
+        let decay = if static_food {
+            self.static_food_decay_tick = self.static_food_decay_tick.wrapping_add(1) & 3;
+            if self.static_food_decay_tick == 0 { (FOOD_DECAY_RATE * 4.0 * dt) as f32 } else { 0.0_f32 }
+        } else {
+            (FOOD_DECAY_RATE * dt) as f32
+        };
+        if static_food && decay == 0.0 {
+            let any_eater_or_lipase = self.scratch.hot.flags[..n_cells]
+                .iter()
+                .any(|&fl| (fl & HOT_FLAG_DEAD) == 0 && (fl & (HOT_FLAG_PHAGO_HUNGRY | HOT_FLAG_LIPASE_SEC)) != 0);
+            if !any_eater_or_lipase {
+                return;
+            }
+        }
         let kill_at_edge = self.config.kill_at_edge;
         let max_food_r = (self.config.dish_radius as f32 - FOOD_RADIUS as f32).max(0.0);
         let max_food_r2 = max_food_r * max_food_r;
@@ -2453,6 +2735,7 @@ impl World {
 
         {
             let cells_ref: &[Cell] = &self.cells;
+            let hot_ref: &HotCellCache = &self.scratch.hot;
             let grid = &self.cell_grid;
             let foods = &mut self.foods[..n_foods];
             let hits = &mut self.food_eat_hits[..n_foods];
@@ -2460,7 +2743,7 @@ impl World {
             if n_foods < PAR_THRESHOLD {
                 for (f, hit) in foods.iter_mut().zip(hits.iter_mut()) {
                     *hit = eval_single_food(
-                        f, cells_ref, n_cells, grid, decay, mobile, viscosity, gravity,
+                        f, cells_ref, hot_ref, n_cells, grid, decay, mobile, has_food_grav, viscosity, gravity,
                         zone_phys, kill_at_edge, max_food_r, max_food_r2, dt, dt_f32,
                     );
                 }
@@ -2470,7 +2753,7 @@ impl World {
                     .zip(hits.par_iter_mut())
                     .for_each(|(f, hit)| {
                         *hit = eval_single_food(
-                            f, cells_ref, n_cells, grid, decay, mobile, viscosity, gravity,
+                            f, cells_ref, hot_ref, n_cells, grid, decay, mobile, has_food_grav, viscosity, gravity,
                             zone_phys, kill_at_edge, max_food_r, max_food_r2, dt, dt_f32,
                         );
                     });
@@ -2697,12 +2980,11 @@ impl World {
                 let last_bcount = self.cells[last].bond_count.min(MAX_BONDS);
                 for b in 0..last_bcount {
                     let partner = self.cells[last].bonds[b].partner;
-                    if partner < self.cells.len() && partner != last {
+                    if partner < self.cells.len() && partner != last && partner != i {
                         let pb = self.cells[partner].bond_count.min(MAX_BONDS);
                         for s in 0..pb {
                             if self.cells[partner].bonds[s].partner == last {
                                 self.cells[partner].bonds[s].partner = i;
-                                break;
                             }
                         }
                     }

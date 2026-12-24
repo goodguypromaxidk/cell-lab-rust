@@ -66,6 +66,7 @@ use crate::challenges_data::{
 };
 use crate::cell_lab_io;
 use crate::constants::*;
+use crate::gpu_compute::ComputeMode;
 use crate::genome::{
     CellType, Genome, Mode, SignalOutput, SignalParam, NUM_CELL_TYPES, TELOMERE_VALUES,
 };
@@ -2228,6 +2229,7 @@ impl UiEngine {
         }
         if draw_flat_button(px + 216.0, body_bot + 8.0, 198.0, 30.0, "Export .substrate", false, false, widgets_enabled) {
             if let Some(path) = save_file_guarded("Cell Lab Substrate", &["substrate"], "plate.substrate") {
+                world.sync_from_gpu();
                 match cell_lab_io::save_android_substrate(&path, world) {
                     Ok(()) => {
                         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("plate.substrate");
@@ -4107,17 +4109,17 @@ impl UiEngine {
         }
     }
 
-    fn draw_settings_panel(&mut self, sw: f32, sh: f32, is_in_game: bool, world: &World, out: &mut UiOutput) {
+    fn draw_settings_panel(&mut self, sw: f32, sh: f32, is_in_game: bool, world: &mut World, out: &mut UiOutput) {
         if is_key_pressed(KeyCode::Escape) {
             if self.settings_save_pending { self.save_settings(); }
             self.modal = ActiveModal::None;
             return;
         }
         let pw = 492.0_f32.min((sw - 16.0).max(320.0));
-        let ph = 510.0_f32;
+        let ph = 596.0_f32.min((sh - TOP_BAR_H - 12.0).max(520.0));
         let (px, py) = if is_in_game {
             let right_x = (sw - pw - 12.0).max(8.0);
-            let top_y = (TOP_BAR_H + 42.0).min((sh - ph - 8.0).max(TOP_BAR_H + 4.0));
+            let top_y = (TOP_BAR_H + 16.0).min((sh - ph - 8.0).max(TOP_BAR_H + 4.0));
             (right_x, top_y)
         } else {
             draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.35));
@@ -4189,72 +4191,75 @@ impl UiEngine {
             }
             rx += r_bw + 4.0;
         }
-        y += 38.0;
+        y += 36.0;
         draw_line(lx, y, lx + cw, y, 1.0, COL_DISABLED_BORDER);
-        y += 12.0;
+        y += 10.0;
+
+        // Compute Backend (CPU | GPU Accelerated — persisted in settings.json)
+        let gpu_ok = world.has_gpu_compute();
+        let mode_tag = match world.compute_mode {
+            ComputeMode::Cpu => "Vanilla 1:1 CPU",
+            ComputeMode::GpuAccelerated => "GPU Spatial Offload",
+        };
+        let tag_w = measure_text(mode_tag, None, 13, 1.0).width;
+        draw_text("Compute Backend", lx, y + 14.0, 16.0, COL_GREEN_TEXT);
+        draw_text(mode_tag, lx + cw - tag_w, y + 13.0, 13.0, COL_HIGHLIGHT);
+        y += 22.0;
+        let cb_bw = ((cw - 8.0) / 2.0).floor();
+        for (ci, &(cm, clbl)) in [(ComputeMode::Cpu, "CPU"), (ComputeMode::GpuAccelerated, "GPU Accelerated")].iter().enumerate() {
+            let muted = cm != ComputeMode::Cpu && !gpu_ok;
+            if draw_flat_button_muted(lx + (ci as f32) * (cb_bw + 8.0), y, cb_bw, 26.0, clbl, world.compute_mode == cm, false, true, muted) {
+                if world.set_compute_mode(cm) {
+                    self.settings.compute_mode = cm; self.save_settings();
+                    self.set_toast(format!("Compute backend: {}", clbl), false);
+                } else {
+                    self.settings.compute_mode = ComputeMode::Cpu; self.save_settings();
+                    self.set_toast("GPU compute unavailable - using CPU Fallback", true);
+                }
+            }
+        }
+        y += 30.0;
+        let ad_col = if gpu_ok { COL_TEXT_DIM } else { Color::new(0.95, 0.55, 0.35, 1.0) };
+        draw_text(&truncate_text_to_width(&format!("Adapter: {}", world.gpu_adapter_label()), 13, cw), lx, y + 12.0, 13.0, ad_col);
+        y += 19.0;
+        draw_line(lx, y, lx + cw, y, 1.0, COL_DISABLED_BORDER);
+        y += 10.0;
 
         // Graphics Presets
         let preset = self.settings.visual.detect_preset();
-        let preset_title = if preset == GraphicsPreset::Custom {
-            "Graphics Preset  (Custom)"
-        } else {
-            "Graphics Preset  (100% Visual Only)"
-        };
+        let preset_title = if preset == GraphicsPreset::Custom { "Graphics Preset  (Custom)" } else { "Graphics Preset  (100% Visual Only)" };
         draw_text(preset_title, lx, y + 14.0, 16.0, COL_GREEN_TEXT);
-        y += 24.0;
-
+        y += 22.0;
         let p_widths = [136.0_f32, 104.0, 104.0, 102.0];
         let mut bx = lx;
         for (pi, &gp) in GraphicsPreset::ALL_SELECTABLE.iter().enumerate() {
             let bw = p_widths[pi];
-            if draw_flat_button(bx, y, bw, 26.0, gp.label(), preset == gp, false, true) {
-                self.settings.visual.apply_preset(gp);
-                self.save_settings();
-            }
+            if draw_flat_button(bx, y, bw, 26.0, gp.label(), preset == gp, false, true) { self.settings.visual.apply_preset(gp); self.save_settings(); }
             bx += bw + 6.0;
         }
-        y += 38.0;
+        y += 33.0;
         draw_line(lx, y, lx + cw, y, 1.0, COL_DISABLED_BORDER);
-        y += 12.0;
+        y += 10.0;
 
         // Individual Visual Settings
         draw_text("Visual Detail & Performance", lx, y + 14.0, 16.0, COL_GREEN_TEXT);
-        y += 24.0;
-
+        y += 22.0;
         draw_text("Cell Detail:", lx, y + 18.0, 15.0, COL_TEXT);
         let cd_bw = 92.0_f32;
         let mut cx = lx + cw - (3.0 * cd_bw + 12.0);
         for &cd in &[CellDetail::Simple, CellDetail::Standard, CellDetail::High] {
-            if draw_flat_button(cx, y, cd_bw, 26.0, cd.label(), self.settings.visual.cell_detail == cd, false, true) {
-                self.settings.visual.cell_detail = cd;
-                self.save_settings();
-            }
+            if draw_flat_button(cx, y, cd_bw, 26.0, cd.label(), self.settings.visual.cell_detail == cd, false, true) { self.settings.visual.cell_detail = cd; self.save_settings(); }
             cx += cd_bw + 6.0;
         }
-        y += 34.0;
-
-        if let Some(v) = draw_checkbox_clipped(lx, y, cw, "Show Flagella & Adhesin Bridges", self.settings.visual.show_tails_and_bridges, py, py + ph, true) {
-            self.settings.visual.show_tails_and_bridges = v;
-            self.save_settings();
-        }
-        y += 28.0;
-
-        if let Some(v) = draw_checkbox_clipped(lx, y, cw, "Show Mutation Halos & Popups", self.settings.visual.show_mutation_fx, py, py + ph, true) {
-            self.settings.visual.show_mutation_fx = v;
-            self.save_settings();
-        }
-        y += 32.0;
-
+        y += 31.0;
+        if let Some(v) = draw_checkbox_clipped(lx, y, cw, "Show Flagella & Adhesin Bridges", self.settings.visual.show_tails_and_bridges, py, py + ph, true) { self.settings.visual.show_tails_and_bridges = v; self.save_settings(); }
+        y += 25.0;
+        if let Some(v) = draw_checkbox_clipped(lx, y, cw, "Show Mutation Halos & Popups", self.settings.visual.show_mutation_fx, py, py + ph, true) { self.settings.visual.show_mutation_fx = v; self.save_settings(); }
+        y += 27.0;
         draw_text("Food Detail:", lx, y + 18.0, 15.0, COL_TEXT);
-        if draw_flat_button(lx + cw - 272.0, y, 130.0, 26.0, "Minimal Dots", self.settings.visual.food_detail == FoodDetail::Minimal, false, true) {
-            self.settings.visual.food_detail = FoodDetail::Minimal;
-            self.save_settings();
-        }
-        if draw_flat_button(lx + cw - 136.0, y, 136.0, 26.0, "Smooth Pellets", self.settings.visual.food_detail == FoodDetail::Smooth, false, true) {
-            self.settings.visual.food_detail = FoodDetail::Smooth;
-            self.save_settings();
-        }
-        y += 36.0;
+        if draw_flat_button(lx + cw - 272.0, y, 130.0, 26.0, "Minimal Dots", self.settings.visual.food_detail == FoodDetail::Minimal, false, true) { self.settings.visual.food_detail = FoodDetail::Minimal; self.save_settings(); }
+        if draw_flat_button(lx + cw - 136.0, y, 136.0, 26.0, "Smooth Pellets", self.settings.visual.food_detail == FoodDetail::Smooth, false, true) { self.settings.visual.food_detail = FoodDetail::Smooth; self.save_settings(); }
+        y += 32.0;
 
         let mut sid = 700usize;
         let cur_food_cap = self.settings.visual.max_rendered_food;

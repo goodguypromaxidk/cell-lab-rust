@@ -507,6 +507,13 @@ impl Genome {
         }
     }
 
+    /// 1:1 Android Cell Lab default genome: single active Phagocyte in M1 with standard defaults.
+    pub fn default_phagocyte() -> Self {
+        let mut g = Self::empty("Default Phagocyte");
+        g.modes[0].active = true;
+        g
+    }
+
     /// Generates a randomized 40-mode genome matching `CellWorld.b(d, d2)` for contamination
     pub fn random(rng: &mut FastRng, allowed_types: &[bool; NUM_CELL_TYPES]) -> Self {
         let mut g = Self::empty("Random Contaminant");

@@ -188,7 +188,7 @@ enum ActiveDropdown {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActiveModal { None, NewPlate, SaveGenome, Settings }
+enum ActiveModal { None, NewPlate, SaveGenome, Settings, About }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlateField { MaxCells, MaxFood, DiameterMult }
@@ -1174,11 +1174,12 @@ impl UiEngine {
             MenuTab::Experiments => self.draw_experiments_tab(content_x, content_y, content_w, content_h, world, bg_enabled, &mut out),
             MenuTab::Challenges => self.draw_challenges_tab(content_x, content_y, content_w, content_h, world, bg_enabled, &mut out),
             MenuTab::GeneBank => self.draw_gene_bank_tab(content_x, content_y, content_w, content_h, world, bg_enabled, &mut out),
-            MenuTab::Mods => self.draw_mods_menu_tab(content_x, content_y, content_w, content_h, bg_enabled, &mut out),
+            MenuTab::Mods => self.draw_mods_menu_tab(content_x, content_y, content_w, content_h, world, bg_enabled, &mut out),
         }
 
         if self.modal == ActiveModal::NewPlate { self.draw_new_plate_modal(sw, sh, world, &mut out); }
-        if self.modal == ActiveModal::Settings { self.draw_settings_panel(sw, sh, false, &mut out); }
+        if self.modal == ActiveModal::Settings { self.draw_settings_panel(sw, sh, false, world, &mut out); }
+        if self.modal == ActiveModal::About { self.draw_about_modal(sw, sh, world); }
         self.tick_and_draw_toast(sw, sh);
         out
     }
@@ -1470,14 +1471,21 @@ impl UiEngine {
                 }
             }
             if draw_flat_button(card_x + card_w - 230.0, cy + 14.0, 102.0, 32.0, "Edit DNA", false, false, enabled) {
-                let new_genome = Arc::new(entry.genome.clone());
-                let init_m = new_genome.initial_mode.min(MAX_MODES - 1);
-                world.load_working_genome(new_genome);
-                self.edit_mode = init_m;
-                self.close_dropdown();
-                self.preview_dirty = true;
-                self.app_state = AppState::Playing;
-                self.play_tab = PlayTab::Genome;
+                if let Err(msg) = self.validate_genome_for_active_challenge(&entry.genome, world) {
+                    self.set_toast(msg, true);
+                } else {
+                    let new_genome = Arc::new(entry.genome.clone());
+                    let init_m = new_genome.initial_mode.min(MAX_MODES - 1);
+                    world.load_working_genome(new_genome);
+                    if self.is_challenge_active() {
+                        self.sanitize_working_genome_for_allowed(world);
+                    }
+                    self.edit_mode = init_m;
+                    self.close_dropdown();
+                    self.preview_dirty = true;
+                    self.app_state = AppState::Playing;
+                    self.play_tab = PlayTab::Genome;
+                }
             }
             if draw_flat_button(card_x + card_w - 118.0, cy + 14.0, 102.0, 32.0, "Launch", true, false, enabled) {
                 let new_genome = Arc::new(entry.genome.clone());
@@ -1655,7 +1663,7 @@ impl UiEngine {
             PlayTab::Substrate => self.draw_substrate_panel(world, sh, widgets_enabled, &mut out),
             PlayTab::Genome => if self.draw_genome_panel(renderer, world, sh, widgets_enabled, &mut out) { dd_opened_this_frame = true; },
             PlayTab::Species => self.draw_species_panel(world, sh, widgets_enabled),
-            PlayTab::Mods => self.draw_mods_side_panel(sh, widgets_enabled, &mut out),
+            PlayTab::Mods => self.draw_mods_side_panel(sh, world, widgets_enabled, &mut out),
             PlayTab::Microscope => {}
         }
 
@@ -1873,7 +1881,8 @@ impl UiEngine {
         if self.draw_top_action_bar(world, sw, visible_cells, widgets_enabled, &mut out) { dd_opened_this_frame = true; }
         let dd_handled = self.draw_active_dropdowns(world, sw, sh, dd_was_open && !modal_open);
         if self.modal == ActiveModal::SaveGenome { self.draw_save_genome_modal(sw, sh, world); }
-        if self.modal == ActiveModal::Settings { self.draw_settings_panel(sw, sh, true, &mut out); }
+        if self.modal == ActiveModal::Settings { self.draw_settings_panel(sw, sh, true, world, &mut out); }
+        if self.modal == ActiveModal::About { self.draw_about_modal(sw, sh, world); }
         if dd_was_open && !dd_opened_this_frame && !dd_handled && is_mouse_button_pressed(MouseButton::Left) {
             if dd_rect_before.map_or(true, |r| !point_in_rect(mouse, r.x, r.y, r.w, r.h)) { self.close_dropdown(); }
         }
@@ -2523,16 +2532,17 @@ impl UiEngine {
         y: f32,
         w: f32,
         h: f32,
+        world: &World,
         enabled: bool,
         out: &mut UiOutput,
     ) {
-        self.draw_mods_panel_contents(x, y, w, h, enabled, false, out);
+        self.draw_mods_panel_contents(x, y, w, h, world, enabled, false, out);
     }
 
-    fn draw_mods_side_panel(&mut self, sh: f32, widgets_enabled: bool, out: &mut UiOutput) {
+    fn draw_mods_side_panel(&mut self, sh: f32, world: &World, widgets_enabled: bool, out: &mut UiOutput) {
         let (px, py, pw, ph) = (0.0, TOP_BAR_H, MODS_PANEL_W, sh - TOP_BAR_H);
         draw_rectangle(px, py, pw, ph, COL_PANEL);
-        self.draw_mods_panel_contents(px, py, pw, ph, widgets_enabled, true, out);
+        self.draw_mods_panel_contents(px, py, pw, ph, world, widgets_enabled, true, out);
         draw_line(px + pw, py, px + pw, py + ph, 2.0, COL_BORDER);
     }
 
@@ -2543,6 +2553,7 @@ impl UiEngine {
         py: f32,
         pw: f32,
         ph: f32,
+        world: &World,
         enabled: bool,
         is_side_panel: bool,
         out: &mut UiOutput,
@@ -2578,8 +2589,9 @@ impl UiEngine {
         }
         draw_line(px, py + header_h, px + pw, py + header_h, 1.5, COL_BORDER);
 
+        let footer_h = 34.0;
         let body_top = py + header_h + 4.0;
-        let body_bot = py + ph - 10.0;
+        let body_bot = py + ph - footer_h;
         let body_h = (body_bot - body_top).max(0.0);
         let mouse: Vec2 = mouse_position().into();
         let in_scroll_area = enabled && point_in_rect(mouse, px, body_top, pw, body_h);
@@ -3097,6 +3109,13 @@ impl UiEngine {
         self.mods_scroll = self.mods_scroll.clamp(0.0, self.mods_max_scroll);
         draw_scrollbar(px + pw - 9.0, body_top + 2.0, (body_h - 4.0).max(0.0), self.mods_scroll, self.mods_max_scroll);
 
+        draw_rectangle(px, body_bot, pw, footer_h, COL_BG);
+        draw_line(px, body_bot, px + pw, body_bot, 1.5, COL_BORDER);
+        draw_text("Drop mods into ./mods/  |  v0.1.0", px + 14.0, body_bot + 21.0, 12.5, COL_TEXT_DIM);
+        if draw_flat_button(px + pw - 70.0, body_bot + 5.0, 56.0, 24.0, "Bug?", false, false, enabled) {
+            self.report_bug(world);
+        }
+
         if do_refresh {
             self.mod_manager.refresh();
             self.set_toast(format!("Refreshed ./mods/ ({} mod(s) found)", self.mod_manager.entries.len()), false);
@@ -3561,11 +3580,19 @@ impl UiEngine {
         let paste_lbl = match self.clipboard_from_mode { Some(src_idx) => format!("Paste Mode (M{})", src_idx + 1), None => "Paste Mode".to_string() };
         if draw_flat_button_muted(px + 170.0, clip_bar_y + 2.0, 160.0, 26.0, &paste_lbl, has_clip, false, widgets_enabled && has_clip, !has_clip) {
             if let Some(copied) = self.mode_clipboard {
-                let g = Arc::make_mut(&mut world.working_genome);
                 let mut pasted = copied;
                 pasted.active = true;
-                g.modes[self.edit_mode] = pasted;
-                self.preview_dirty = true;
+                let mut candidate = (*world.working_genome).clone();
+                candidate.modes[self.edit_mode] = pasted;
+                if self.is_challenge_active() && !world.config.allowed_cell_types[pasted.cell_type.idx()] {
+                    self.set_toast(format!("{} is disallowed in this challenge", pasted.cell_type.name()), true);
+                } else if let Err(msg) = self.validate_genome_for_active_challenge(&candidate, world) {
+                    self.set_toast(msg, true);
+                } else {
+                    let g = Arc::make_mut(&mut world.working_genome);
+                    g.modes[self.edit_mode] = pasted;
+                    self.preview_dirty = true;
+                }
             }
         }
         if draw_flat_button(px + 338.0, clip_bar_y + 2.0, 150.0, 26.0, "Swap Children", false, false, widgets_enabled) {
@@ -3580,7 +3607,7 @@ impl UiEngine {
             self.preview_dirty = true;
         }
 
-        if draw_flat_button(px + 10.0, io_bar_y + 2.0, 234.0, 24.0, "Import .genome", true, false, widgets_enabled) {
+        if draw_flat_button(px + 10.0, io_bar_y + 2.0, 154.0, 24.0, "Import .genome", true, false, widgets_enabled) {
             if let Some(path) = pick_file_guarded("Cell Lab Genome", &["genome"]) {
                 match cell_lab_io::load_android_genome(&path) {
                     Ok(genome) => {
@@ -3596,7 +3623,7 @@ impl UiEngine {
                 }
             }
         }
-        if draw_flat_button(px + 252.0, io_bar_y + 2.0, 236.0, 24.0, "Export .genome", false, false, widgets_enabled) {
+        if draw_flat_button(px + 172.0, io_bar_y + 2.0, 154.0, 24.0, "Export .genome", false, false, widgets_enabled) {
             let default_name = format!("{}.genome", cell_lab_io::sanitize_filename(world.working_genome.name));
             if let Some(path) = save_file_guarded("Cell Lab Genome", &["genome"], &default_name) {
                 match cell_lab_io::save_android_genome(&path, &world.working_genome) {
@@ -3608,6 +3635,12 @@ impl UiEngine {
                     Err(e) => self.set_toast(format!("Genome export failed: {}", e), true),
                 }
             }
+        }
+        if draw_flat_button(px + 334.0, io_bar_y + 2.0, 154.0, 24.0, "Reset Genome", false, false, widgets_enabled) {
+            world.load_working_genome(Arc::new(Genome::default_phagocyte()));
+            self.edit_mode = 0;
+            self.preview_dirty = true;
+            self.set_toast("Reset genome to default Phagocyte", false);
         }
 
         draw_line(px, body_top, px + pw, body_top, 1.5, COL_BORDER);
@@ -4011,19 +4044,30 @@ impl UiEngine {
                         self.load_bank_scroll = (self.load_bank_scroll - wheel_delta(wy)).clamp(0.0, max_scroll);
                     }
                     self.load_bank_scroll = self.load_bank_scroll.clamp(0.0, max_scroll);
+                    let mut selected_genome: Option<Genome> = None;
                     for (i, item) in self.gene_bank.iter().enumerate() {
                         let by = list_top + (i as f32) * 30.0 - self.load_bank_scroll;
                         if by < list_top - 2.0 || by + 26.0 > list_bot + 2.0 { continue; }
                         if draw_flat_button(x + 6.0, by, w - 18.0, 26.0, &item.name, false, false, dd_interactive) {
-                            let new_genome = Arc::new(item.genome.clone());
-                            let init_m = new_genome.initial_mode.min(MAX_MODES - 1);
-                            world.load_working_genome(new_genome);
-                            self.edit_mode = init_m;
-                            self.preview_dirty = true;
-                            self.close_dropdown();
+                            selected_genome = Some(item.genome.clone());
                             handled = true;
                             break;
                         }
+                    }
+                    if let Some(genome) = selected_genome {
+                        if let Err(msg) = self.validate_genome_for_active_challenge(&genome, world) {
+                            self.set_toast(msg, true);
+                        } else {
+                            let new_genome = Arc::new(genome);
+                            let init_m = new_genome.initial_mode.min(MAX_MODES - 1);
+                            world.load_working_genome(new_genome);
+                            if self.is_challenge_active() {
+                                self.sanitize_working_genome_for_allowed(world);
+                            }
+                            self.edit_mode = init_m;
+                            self.preview_dirty = true;
+                        }
+                        self.close_dropdown();
                     }
                     draw_scrollbar(x + w - 9.0, list_top, list_bot - list_top, self.load_bank_scroll, max_scroll);
                 }
@@ -4063,7 +4107,7 @@ impl UiEngine {
         }
     }
 
-    fn draw_settings_panel(&mut self, sw: f32, sh: f32, is_in_game: bool, out: &mut UiOutput) {
+    fn draw_settings_panel(&mut self, sw: f32, sh: f32, is_in_game: bool, world: &World, out: &mut UiOutput) {
         if is_key_pressed(KeyCode::Escape) {
             if self.settings_save_pending { self.save_settings(); }
             self.modal = ActiveModal::None;
@@ -4089,6 +4133,14 @@ impl UiEngine {
         // Header
         draw_text("Settings", lx, py + 25.0, 21.0, COL_HIGHLIGHT);
         draw_text("F11: Toggle Fullscreen | Auto-saved to ./settings.toml", lx, py + 43.0, 12.5, COL_TEXT_DIM);
+        if draw_flat_button(px + pw - 252.0, py + 12.0, 60.0, 28.0, "About", false, false, true) {
+            if self.settings_save_pending { self.save_settings(); }
+            self.modal = ActiveModal::About;
+            return;
+        }
+        if draw_flat_button(px + pw - 186.0, py + 12.0, 106.0, 28.0, "Report a Bug", true, false, true) {
+            self.report_bug(world);
+        }
         if draw_flat_button(px + pw - 74.0, py + 12.0, 60.0, 28.0, "Close", false, false, true) {
             if self.settings_save_pending { self.save_settings(); }
             self.modal = ActiveModal::None;
@@ -4261,6 +4313,101 @@ impl UiEngine {
             if self.settings_save_pending { self.save_settings(); }
             self.modal = ActiveModal::None;
         }
+    }
+
+    fn draw_about_modal(&mut self, sw: f32, sh: f32, world: &World) {
+        if is_key_pressed(KeyCode::Escape) {
+            self.modal = ActiveModal::None;
+            return;
+        }
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.55));
+        let (mw, mh) = (460.0_f32.min((sw - 20.0).max(300.0)), 316.0);
+        let (mx, my) = ((sw - mw) * 0.5, (sh - mh) * 0.5);
+        draw_rectangle(mx, my, mw, mh, COL_PANEL);
+        draw_rectangle_lines(mx, my, mw, mh, 2.0, COL_BORDER);
+        draw_text("About / Help", mx + 18.0, my + 28.0, 21.0, COL_HIGHLIGHT);
+        draw_text(concat!("v", env!("CARGO_PKG_VERSION")), mx + mw - 68.0, my + 27.0, 15.0, COL_GREEN_TEXT);
+        draw_line(mx + 12.0, my + 40.0, mx + mw - 12.0, my + 40.0, 1.5, COL_BORDER);
+
+        let mut cy = my + 62.0;
+        for line in [
+            "Cell Lab (Rust) - Desktop Laboratory Edition",
+            "Space: Freeze / Observe   |   R: Fit dish   |   F11: Fullscreen",
+            "WASD / Arrows / Middle-Drag: Pan   |   Scroll: Zoom",
+            "F1-F4: Substrate / Microscope / Genome / Species",
+            "Left-Click: Active tool   |   Right-Click: Drop food",
+            "Saved genomes auto-load from ./saves/genomes/",
+        ] {
+            let col = if cy == my + 62.0 { COL_TEXT } else { COL_TEXT_DIM };
+            draw_text(line, mx + 18.0, cy, 13.5, col);
+            cy += 22.0;
+        }
+
+        cy += 6.0;
+        draw_line(mx + 12.0, cy, mx + mw - 12.0, cy, 1.0, COL_DISABLED_BORDER);
+        cy += 20.0;
+        let mode_lbl = match self.active_challenge_def() {
+            Some(ch) => format!("Mode: Challenge ({})", ch.spec.title),
+            None => "Mode: Sandbox".to_string(),
+        };
+        draw_text(&truncate_text_to_width(&mode_lbl, 13, mw - 36.0), mx + 18.0, cy, 13.0, COL_GREEN_TEXT);
+        cy += 18.0;
+        let enabled_mods = self.mod_manager.entries.iter().filter(|e| e.enabled).count();
+        draw_text(
+            &format!("Cells: {}  |  Food: {}  |  Speed: {}  |  Active Mods: {}", world.cells.len(), world.foods.len(), self.temp_speed.short_label(), enabled_mods),
+            mx + 18.0,
+            cy,
+            13.0,
+            COL_TEXT_DIM,
+        );
+
+        let btn_y = my + mh - 46.0;
+        if draw_flat_button(mx + 18.0, btn_y, 136.0, 30.0, "Report a Bug", true, false, true) {
+            self.report_bug(world);
+        }
+        if draw_flat_button(mx + mw - 108.0, btn_y, 90.0, 30.0, "Close", false, false, true) {
+            self.modal = ActiveModal::None;
+            return;
+        }
+        let mouse: Vec2 = mouse_position().into();
+        if !point_in_rect(mouse, mx, my, mw, mh) && take_ui_left_click() {
+            self.modal = ActiveModal::None;
+        }
+    }
+
+    fn build_bug_report_summary(&self, world: &World) -> String {
+        let mode_str = match self.active_challenge_def() {
+            Some(ch) => format!("Challenge ({}: {})", ch.spec.id, ch.spec.title),
+            None => "Sandbox".to_string(),
+        };
+        let enabled_mods: Vec<&str> = self
+            .mod_manager
+            .entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.id.as_str())
+            .collect();
+        let mods_str = if enabled_mods.is_empty() {
+            "None".to_string()
+        } else {
+            enabled_mods.join(", ")
+        };
+        format!(
+            "Version: v{}\nMode: {}\nCells: {} | Food: {} | Speed: {}\nEnabled Mods: {}",
+            env!("CARGO_PKG_VERSION"),
+            mode_str,
+            world.cells.len(),
+            world.foods.len(),
+            self.temp_speed.short_label(),
+            mods_str
+        )
+    }
+
+    fn report_bug(&mut self, world: &World) {
+        let summary = self.build_bug_report_summary(world);
+        let _ = copy_text_to_clipboard(&summary);
+        open_url_in_browser(BUG_REPORT_URL);
+        self.set_toast("Copied debug info! Opening GitHub Issues...", false);
     }
 
     fn maybe_snap(&self, val: f32, min: f32, max: f32) -> f32 {
@@ -4713,3 +4860,100 @@ fn is_same_species_cluster(founder: &Genome, cand: &Genome) -> bool {
     true
 }
 
+const BUG_REPORT_URL: &str =
+    "https://github.com/goodguypromaxidk/cell-lab-rust/issues/new?template=bug_report.md";
+
+fn copy_text_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(mut child) = Command::new("clip")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            return child.wait().map(|s| s.success()).unwrap_or(false);
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut child) = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            return child.wait().map(|s| s.success()).unwrap_or(false);
+        }
+        false
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (bin, args) in [
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+            ("wl-copy", &[][..]),
+        ] {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn open_url_in_browser(url: &str) {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}

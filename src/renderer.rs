@@ -464,8 +464,8 @@ void main() {
     float boost = max(z - 1.0, 0.0);
     vec2 sun_dir = vec2(cos(u_sun_angle), sin(u_sun_angle));
 
-    float clamped_r2 = min(r2, 1.0);
-    float ds = 1.0 + (1.0 - z_eff) * (1.0 - clamped_r2) / z_eff;
+    float clamped_r = min(sqrt(r2), 1.0);
+    float ds = 1.0 + (1.0 - z_eff) * (1.0 - clamped_r) / z_eff;
     float py = dot(sun_dir, p);
     float base_l = max((py * (1.0 - z_eff) + z_eff) / (ds * ds), 0.0);
     float l = base_l * (1.0 + 0.5 * boost) * max(u_light_amount, 0.0);

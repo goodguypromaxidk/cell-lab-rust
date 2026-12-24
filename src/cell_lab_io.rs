@@ -1065,12 +1065,12 @@ pub fn encode_android_v23_substrate(world: &World) -> Result<Vec<u8>, String> {
     hdr.write_f64(finite_clamp(cfg.light_amount, 0.0, 2.0, 0.0)); // 44..52
     hdr.write_f64(finite_clamp(cfg.light_dir_change, 0.0, 1.0, 0.0)); // 52..60
     hdr.write_f64(finite_clamp(cfg.light_range, 0.1, 2.0, 0.72)); // 60..68
-    hdr.write_f64(finite_clamp(
+    hdr.write_f64(Cell::wrap_angle(-finite_clamp(
         cfg.sun_angle,
         -1e6,
         1e6,
         std::f64::consts::FRAC_PI_2,
-    )); // 68..76
+    ))); // 68..76
     hdr.write_f64(finite_clamp(cfg.viscosity, 0.0, 150.0, VISCOSITY)); // 76..84
 
     // 18-item gene pool (84..106)
@@ -1132,13 +1132,13 @@ pub fn encode_android_v23_substrate(world: &World) -> Result<Vec<u8>, String> {
         // 96-byte kinematics header
         inner.write_i32(ANDROID_SUBSTRATE_V23); // +0..+4
         inner.write_f64(cx); // +4..+12
-        inner.write_f64(cy); // +12..+20
-        inner.write_f64(Cell::wrap_angle(finite_clamp(c.angle, -1e6, 1e6, 0.0))); // +20..+28
+        inner.write_f64(-cy); // +12..+20
+        inner.write_f64(Cell::wrap_angle(-finite_clamp(c.angle, -1e6, 1e6, 0.0))); // +20..+28
         inner.write_f64(finite_clamp(c.tail_phase as f64, -1000.0, 1000.0, 0.0)); // +28..+36
         inner.write_f64(finite_clamp(c.vx, -50.0, 50.0, 0.0)); // +36..+44
-        inner.write_f64(finite_clamp(c.vy, -50.0, 50.0, 0.0)); // +44..+52
+        inner.write_f64(-finite_clamp(c.vy, -50.0, 50.0, 0.0)); // +44..+52
         inner.write_f64(0.0); // +52..+60: internal field (`_d6`)
-        inner.write_f64(finite_clamp(c.ang_vel, -50.0, 50.0, 0.0)); // +60..+68
+        inner.write_f64(-finite_clamp(c.ang_vel, -50.0, 50.0, 0.0)); // +60..+68
         inner.write_f64(cell_radius); // +68..+76
         inner.write_f64(finite_clamp(c.mass, MIN_MASS, c.max_mass(), DEFAULT_SPAWN_MASS)); // +76..+84
         inner.write_f64(finite_clamp(c.age, 0.0, 10_000.0, 0.1)); // +84..+92
@@ -1153,10 +1153,17 @@ pub fn encode_android_v23_substrate(world: &World) -> Result<Vec<u8>, String> {
             let bond = c.bonds[b];
             if bond.partner < export_cell_count && bond.partner != cell_idx {
                 inner.write_i32(bond.partner as i32);
-                inner.write_f64(Cell::wrap_angle(finite_clamp(bond.angle1, -1e6, 1e6, 0.0)));
-                inner.write_f64(Cell::wrap_angle(finite_clamp(bond.angle2, -1e6, 1e6, 0.0)));
+                inner.write_f64(Cell::wrap_angle(-finite_clamp(bond.angle1, -1e6, 1e6, 0.0)));
+                inner.write_f64(Cell::wrap_angle(-finite_clamp(bond.angle2, -1e6, 1e6, 0.0)));
                 inner.write_bool(bond.is_birth_bond);
-                inner.write_bytes(&[0u8; 24]);
+                inner.write_bytes(&[0u8; 16]);
+                inner.write_f32(finite_clamp_f32(
+                    bond.stiffness,
+                    0.0,
+                    35.0,
+                    ANDROID_DEFAULT_ADHESIN_STIFFNESS,
+                ));
+                inner.write_f32(finite_clamp_f32(bond.length_offset, 0.0, 0.01, 0.0));
                 written_links += 1;
             }
         }
@@ -1190,7 +1197,17 @@ pub fn encode_android_v23_substrate(world: &World) -> Result<Vec<u8>, String> {
         inner.write_f64(finite_clamp(c.signals[1], -1.0, 1.0, 0.0)); // tail+20..+28
         inner.write_f64(finite_clamp(c.signals[2], -1.0, 1.0, 0.0)); // tail+28..+36
         inner.write_f64(finite_clamp(c.nitrate, 0.0, 1.0, nitrate_env)); // tail+36..+44
-        inner.write_bytes(&[0u8; 61]); // tail+44..+105
+        inner.write_bool(c.mirror); // tail+44..+45
+        for k in 0..4usize {
+            inner.write_f32(finite_clamp(c.signals[k], -1.0, 1.0, 0.0) as f32);
+            inner.write_f32(finite_clamp(c.signal_targets[k], -20.0, 20.0, 0.0) as f32);
+        } // tail+45..+77
+        inner.write_f32(finite_clamp_f32(c.d_dna_damage, 0.0, 10.0, 0.0)); // tail+77..+81
+        inner.write_f32(finite_clamp_f32(c.injury, 0.0, 10.0, 0.0)); // tail+81..+85
+        inner.write_f32(finite_clamp_f32(c.myo_contract, -0.5, 0.5, 0.0)); // tail+85..+89
+        inner.write_f32(finite_clamp_f32(c.myo_bend, -1.0, 1.0, 0.0)); // tail+89..+93
+        inner.write_f32(finite_clamp_f32(c.myo_lift, -1.0, 1.0, 0.0)); // tail+93..+97
+        inner.write_bytes(&[0u8; 8]); // tail+97..+105
         inner.write_i32(telomeres); // tail+105..+109 (`-1` for infinite)
         inner.write_bytes(&[0u8; 8]); // tail+109..+117
     }
@@ -1212,7 +1229,7 @@ pub fn encode_android_v23_substrate(world: &World) -> Result<Vec<u8>, String> {
     inner.write_i32(valid_foods.len() as i32);
     for f in valid_foods {
         inner.write_f32(f.x);
-        inner.write_f32(f.y);
+        inner.write_f32(-f.y);
         inner.write_f32(f.mass);
     }
 
@@ -1399,8 +1416,8 @@ fn load_clrs_substrate(payload: &[u8], world: &mut World) -> Result<(), String> 
                 let a = r.read_u32()? as usize;
                 let b = r.read_u32()? as usize;
                 let is_birth_bond = r.read_bool()?;
-                let angle1 = r.read_f64()?;
-                let angle2 = r.read_f64()?;
+                let angle1 = finite_clamp(r.read_f64()?, -1e6, 1e6, 0.0);
+                let angle2 = finite_clamp(r.read_f64()?, -1e6, 1e6, 0.0);
                 let stiffness = finite_clamp_f32(r.read_f32()?, 0.0, 35.0, 15.0);
                 let length_offset = finite_clamp_f32(r.read_f32()?, 0.0, 0.01, 0.0);
                 if a < n_cells
@@ -1950,7 +1967,7 @@ fn load_android_cells_and_links(
                 };
                 let link_kl = if layout.link_size == ANDROID_LINK_SIZE_V23 {
                     match (peek_f32(body, slot_start + 37), peek_f32(body, slot_start + 41)) {
-                        (Some(k), Some(l)) if k.is_finite() && l.is_finite() => {
+                        (Some(k), Some(l)) if k.is_finite() && l.is_finite() && k > 0.0 => {
                             Some((k.clamp(0.0, 35.0), l.clamp(0.0, 0.01)))
                         }
                         _ => None,

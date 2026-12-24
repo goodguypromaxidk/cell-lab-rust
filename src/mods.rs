@@ -1988,15 +1988,25 @@ fn save_params_to_toml(path: &Path, params: &[ModParamDef]) -> Result<(), String
 
         if let Some((k, _)) = stripped.split_once('=') {
             let k_trim = k.trim();
+            let uncommented = strip_toml_comment(line);
+            let comment_part = &line[uncommented.len()..];
+            let lead_ws = &uncommented[..uncommented.len() - uncommented.trim_start().len()];
+            let pre_comment_ws = &uncommented[uncommented.trim_end().len()..];
+            let trailer = if comment_part.is_empty() {
+                String::new()
+            } else {
+                let sep = if pre_comment_ws.is_empty() { " " } else { pre_comment_ws };
+                format!("{}{}", sep, comment_part)
+            };
             if in_flat_params {
                 if let Some(p) = params.iter().find(|p| p.key == k_trim) {
-                    out_lines.push(format!("{} = {:.3}", p.key, p.value));
+                    out_lines.push(format!("{}{} = {}{}", lead_ws, p.key, fmt_toml_f32(p.value), trailer));
                     continue;
                 }
             } else if let Some(ref subk) = cur_subkey {
                 if k_trim.eq_ignore_ascii_case("value") {
                     if let Some(p) = params.iter().find(|p| &p.key == subk) {
-                        out_lines.push(format!("value = {:.3}", p.value));
+                        out_lines.push(format!("{}{} = {}{}", lead_ws, k_trim, fmt_toml_f32(p.value), trailer));
                         continue;
                     }
                 }
@@ -2008,6 +2018,17 @@ fn save_params_to_toml(path: &Path, params: &[ModParamDef]) -> Result<(), String
     let mut out = out_lines.join("\n");
     out.push('\n');
     fs::write(path, out).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}
+
+fn fmt_toml_f32(v: f32) -> String {
+    let clean = if !v.is_finite() || v.abs() < 5e-7 { 0.0 } else { v };
+    let s = format!("{:.6}", clean);
+    let trimmed = s.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{}0", trimmed)
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn strip_toml_comment(line: &str) -> &str {

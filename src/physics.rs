@@ -1330,8 +1330,8 @@ fn eval_cell_physics<F: FnMut(&[ContactEvent])>(
                 0.0
             };
             let eff_water_base = zone.water_density.unwrap_or(base_density);
-            let water_density = eff_water_base - density_gradient * (y_up * inv_dish_radius);
-            // Positive fy moves downward (+cy); light Buoyocytes (< water_density) get negative fy (float up)
+            let water_density = eff_water_base + density_gradient * (cy * inv_dish_radius);
+            // Active screen camera maps -cy to top (air) and +cy to bottom (water): +fy moves down into water
             let water_fy = (cell_density - water_density) * gravity * m_body;
             let air_fy = (1.0 - zone.air_density) * gravity * zone.air_gravity_mult * m_body;
             fy += water_fy * sub + air_fy * (1.0 - sub);

@@ -14,3 +14,5 @@ assets/challenges/*
 constants.rs
 
 *.zip
+
+settings.json

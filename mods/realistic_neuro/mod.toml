@@ -1,0 +1,92 @@
+id = "realistic_neuro"
+name = "Realistic Smart Cells"
+version = "1.0.0"
+author = "Community"
+kind = "code"
+enabled = false
+entry = "mod.lua"
+description = "Adds metabolic cost, refractory periods, habituation, nociception, and gated per-channel noise to smart cells."
+
+[params.brain_tax]
+label = "Brain Tax"
+value = 0.004
+default = 0.004
+min = 0.0
+max = 0.05
+
+[params.signal_decay]
+label = "Signal Decay"
+value = 0.12
+default = 0.12
+min = 0.0
+max = 2.0
+
+[params.noise]
+label = "Neural Noise"
+value = 0.02
+default = 0.02
+min = 0.0
+max = 0.5
+
+[params.noise_only_when_active]
+label = "Gate Noise to Active Signals"
+value = 1.0
+default = 1.0
+min = 0.0
+max = 1.0
+
+[params.noise_s1]
+label = "Noise on S1"
+value = 1.0
+default = 1.0
+min = 0.0
+max = 1.0
+
+[params.noise_s2]
+label = "Noise on S2"
+value = 1.0
+default = 1.0
+min = 0.0
+max = 1.0
+
+[params.noise_s3]
+label = "Noise on S3"
+value = 1.0
+default = 1.0
+min = 0.0
+max = 1.0
+
+[params.noise_s4]
+label = "Noise on S4"
+value = 0.0
+default = 0.0
+min = 0.0
+max = 1.0
+
+[params.deadzone]
+label = "Firing Threshold (Deadzone)"
+value = 0.04
+default = 0.04
+min = 0.0
+max = 0.5
+
+[params.refractory]
+label = "Refractory Cooldown"
+value = 0.35
+default = 0.35
+min = 0.0
+max = 2.0
+
+[params.habituation]
+label = "Sensory Habituation"
+value = 0.6
+default = 0.6
+min = 0.0
+max = 3.0
+
+[params.injury_reflex]
+label = "Injury -> S4 Reflex"
+value = 1.2
+default = 1.2
+min = 0.0
+max = 5.0

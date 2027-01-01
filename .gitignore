@@ -1,0 +1,63 @@
+# Build artifacts
+/target/
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# Backups, logs & temp files
+*.bak
+*.bak*
+*.tmp
+*.log
+.vs/
+
+# Personal saves, settings, genomes & substrates
+/saves/
+/genomes/
+/substrates/
+settings.toml
+settings.json
+*.save
+*.sav
+*.genome
+*.substrate
+
+# Video & audio
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+*.wav
+*.ogg
+*.mp3
+*.flac
+*.m4a
+
+# Extracted assets
+*.glsl
+*.vert
+*.frag
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.gif
+*.ico
+*.ttf
+*.otf
+*.apk
+*.dex
+*.jar
+# Scratch files, helper scripts & extracted level XML
+/*.txt
+/*.ps1
+/constants.rs
+assets/challenges/levels.xml
+# Scratch files, helper scripts & extracted level XML
+/*.txt
+/*.ps1
+/constants.rs
+assets/challenges/levels.xml
